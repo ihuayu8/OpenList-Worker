@@ -77,6 +77,7 @@ export const s3Router = new Hono()
 const S3_XMLNS = "http://s3.amazonaws.com/doc/2006-03-01/"
 const S3_MP_META_PREFIX = "openlist_s3mp_meta:"
 const S3_MP_PART_PREFIX = "openlist_s3mp_part:"
+const S3_MP_STATE_PREFIX = "openlist_s3mp_state:"
 const S3_MP_TTL_MS = 24 * 60 * 60 * 1000
 const MAX_LIST_KEYS = 1000
 const MAX_RECURSIVE_DIRS = 200
@@ -134,6 +135,8 @@ interface S3MultipartPartRecord {
 const s3MpMetaKey = (uploadId: string) => `${S3_MP_META_PREFIX}${uploadId}`
 const s3MpPartKey = (uploadId: string, partNumber: number) =>
   `${S3_MP_PART_PREFIX}${uploadId}:${partNumber}`
+const s3MpStateKey = (uploadId: string, partNumber: number) =>
+  `${S3_MP_STATE_PREFIX}${uploadId}:${partNumber}`
 
 function xmlEscape(s: string): string {
   return String(s)
@@ -150,12 +153,48 @@ function formatXmlEtag(etag: string): string {
 }
 
 function xmlUnescape(s: string): string {
-  return String(s)
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, "&")
+  // 单遍解码命名实体与十进制/十六进制数字字符引用（如 Go encoding/xml 产出的 `&#34;` / `&#39;`），
+  // 既兼容 rclone / aws-sdk-go，又避免 `&amp;#34;` 被双重解码。
+  return String(s).replace(
+    /&(?:#(\d+)|#x([0-9a-fA-F]+)|(lt|gt|quot|apos|amp));/gi,
+    (full, dec, hex, named) => {
+      if (dec !== undefined) {
+        const cp = Number.parseInt(dec, 10)
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff
+          ? String.fromCodePoint(cp)
+          : full
+      }
+      if (hex !== undefined) {
+        const cp = Number.parseInt(hex, 16)
+        return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff
+          ? String.fromCodePoint(cp)
+          : full
+      }
+      switch (String(named).toLowerCase()) {
+        case "lt":
+          return "<"
+        case "gt":
+          return ">"
+        case "quot":
+          return '"'
+        case "apos":
+          return "'"
+        case "amp":
+          return "&"
+        default:
+          return full
+      }
+    },
+  )
+}
+
+function normalizeS3Etag(raw: string): string {
+  return xmlUnescape(raw)
+    .trim()
+    .replace(/^W\//i, "")
+    .replace(/^"+|"+$/g, "")
+    .trim()
+    .toLowerCase()
 }
 
 function encodeS3KeyForUrl(key: string): string {
@@ -1865,9 +1904,9 @@ async function handleDeleteObjects(
   const body = await readVerifiedS3Xml(c, auth)
   if (!body.ok) return body.response
 
-  const quiet = /<Quiet>\s*true\s*<\/Quiet>/i.test(body.xml)
+  const quiet = /<Quiet(?:\s[^>]*)?>\s*true\s*<\/Quiet>/i.test(body.xml)
   const keys: string[] = []
-  const keyRe = /<Key>([\s\S]*?)<\/Key>/gi
+  const keyRe = /<Key(?:\s[^>]*)?>([\s\S]*?)<\/Key>/gi
   let m: RegExpExecArray | null
   while ((m = keyRe.exec(body.xml)) !== null) {
     keys.push(xmlUnescape(m[1]).replace(/^\/+/, ""))
@@ -2141,7 +2180,13 @@ async function handleUploadPart(
         { "Retry-After": "1" },
       )
     }
-    if (prevPart.nextDriverSession) {
+    const prevState = await getSessionJson<{ driverSession?: string }>(
+      s3MpStateKey(uploadId, partNumber - 1),
+      c.env,
+    )
+    if (prevState?.driverSession) {
+      activeDriverSession = prevState.driverSession
+    } else if (prevPart.nextDriverSession) {
       activeDriverSession = prevPart.nextDriverSession
     }
   }
@@ -2224,11 +2269,22 @@ async function handleUploadPart(
       dataBase64 = bytesToBase64(body.data)
     }
 
+    // 顺序流式驱动的续传状态（含 ≤256KiB 尾块）单独存于 s3MpStateKey，
+    // 写入当前片状态与分片记录后立即清理前一片的旧状态，保证全过程 KV 与 Complete 内存均为 O(1)。
+    if (session.sequential && nextDriverSession) {
+      await putSessionJson(
+        s3MpStateKey(uploadId, partNumber),
+        { driverSession: nextDriverSession },
+        c.env,
+        S3_MP_TTL_MS,
+      )
+    }
+
     const record: S3MultipartPartRecord = {
       partNumber,
       etag: body.md5Hex,
       driverTag,
-      nextDriverSession,
+      nextDriverSession: session.sequential ? undefined : nextDriverSession,
       size: body.data.length,
       lastModified: new Date().toISOString(),
       dataBase64,
@@ -2239,6 +2295,18 @@ async function handleUploadPart(
       c.env,
       S3_MP_TTL_MS,
     )
+
+    if (session.sequential && nextDriverSession && partNumber > 1) {
+      const dropPrev = deleteSessionJson(
+        s3MpStateKey(uploadId, partNumber - 1),
+        c.env,
+      ).catch(() => {})
+      if (ctx.waitUntil) {
+        ctx.waitUntil(dropPrev)
+      } else {
+        await dropPrev
+      }
+    }
 
     return s3EmptyResponse(200, { ETag: `"${body.md5Hex}"` }, c)
   } catch (e: any) {
@@ -2354,9 +2422,17 @@ async function cleanupS3Multipart(
   for (const pn of partNumbers) {
     keySet.add(s3MpPartKey(uploadId, pn))
   }
+  if (partNumbers.length > 0) {
+    const lastPn = partNumbers[partNumbers.length - 1]
+    keySet.add(s3MpStateKey(uploadId, lastPn))
+  }
   if (includeList) {
-    const extraKeys = await listSessionKeys(`${S3_MP_PART_PREFIX}${uploadId}:`, env)
-    for (const k of extraKeys) keySet.add(k)
+    const [extraParts, extraStates] = await Promise.all([
+      listSessionKeys(`${S3_MP_PART_PREFIX}${uploadId}:`, env),
+      listSessionKeys(`${S3_MP_STATE_PREFIX}${uploadId}:`, env),
+    ])
+    for (const k of extraParts) keySet.add(k)
+    for (const k of extraStates) keySet.add(k)
   }
   await Promise.all(Array.from(keySet).map((k) => deleteSessionJson(k, env)))
 }
@@ -2390,18 +2466,15 @@ async function handleCompleteMultipartUpload(
 
   // 解析 <Part><PartNumber>N</PartNumber><ETag>...</ETag></Part>
   const requestedParts: Array<{ partNumber: number; etag: string }> = []
-  const partBlockRe = /<Part>([\s\S]*?)<\/Part>/gi
+  const partBlockRe = /<Part(?:\s[^>]*)?>([\s\S]*?)<\/Part>/gi
   let pm: RegExpExecArray | null
   while ((pm = partBlockRe.exec(body.xml)) !== null) {
     const block = pm[1]
-    const numMatch = /<PartNumber>\s*(\d+)\s*<\/PartNumber>/i.exec(block)
-    const etagMatch = /<ETag>\s*([\s\S]*?)\s*<\/ETag>/i.exec(block)
+    const numMatch = /<PartNumber(?:\s[^>]*)?>\s*(\d+)\s*<\/PartNumber>/i.exec(block)
+    const etagMatch = /<ETag(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/ETag>/i.exec(block)
     if (!numMatch) continue
     const partNumber = Number.parseInt(numMatch[1], 10)
-    const etag = xmlUnescape(etagMatch?.[1] || "")
-      .replace(/^"+|"+$/g, "")
-      .trim()
-      .toLowerCase()
+    const etag = normalizeS3Etag(etagMatch?.[1] || "")
     requestedParts.push({ partNumber, etag })
   }
 
@@ -2497,10 +2570,20 @@ async function handleCompleteMultipartUpload(
           partNumber: p.partNumber,
           etag: p.driverTag || p.etag,
         }))
-        const finalDriverSession =
-          (session.sequential
-            ? validParts[validParts.length - 1]?.nextDriverSession
-            : undefined) || session.driverSession
+        let finalDriverSession = session.driverSession
+        if (session.sequential) {
+          const lastPart = validParts[validParts.length - 1]
+          const lastState = lastPart
+            ? await getSessionJson<{ driverSession?: string }>(
+                s3MpStateKey(uploadId, lastPart.partNumber),
+                c.env,
+              )
+            : null
+          finalDriverSession =
+            lastState?.driverSession ||
+            lastPart?.nextDriverSession ||
+            session.driverSession
+        }
         await driver.completeUploadSession(
           finalDriverSession,
           partTags,

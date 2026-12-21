@@ -1148,10 +1148,12 @@ test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and s
     assert.equal(up1.status, 200)
     const etag1 = up1.headers.get("etag")!
 
-    // KV must NOT contain buffered full-part dataBase64
+    // KV part metadata record must remain tiny (< 1 KiB) and NOT contain buffered dataBase64;
+    // the ≤ 256 KiB streaming tail lives in its own state key and is pruned as parts advance.
     const storedPart1Raw = kv.store.get(`openlist_s3mp_part:${uploadId}:1`) || ""
-    assert.ok(storedPart1Raw.length > 0 && storedPart1Raw.length < 100 * 1024)
+    assert.ok(storedPart1Raw.length > 0 && storedPart1Raw.length < 1024)
     assert.equal(storedPart1Raw.includes("dataBase64"), false)
+    assert.ok(kv.store.has(`openlist_s3mp_state:${uploadId}:1`))
 
     // Idempotent retry of Part 1 does NOT re-send to Google Drive
     const callsBeforeRetry = streamingPutCalls
@@ -1178,6 +1180,9 @@ test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and s
     )
     assert.equal(up2.status, 200)
     const etag2 = up2.headers.get("etag")!
+    // Old streaming state for Part 1 must be pruned once Part 2 advances (O(1) KV storage)
+    assert.equal(kv.store.has(`openlist_s3mp_state:${uploadId}:1`), false)
+    assert.ok(kv.store.has(`openlist_s3mp_state:${uploadId}:2`))
 
     // Upload Part 3 (88 KiB + 12,345 B = 102,457 B < 256 KiB → held as tail)
     __clearSessionMemoryForTest()
@@ -1190,13 +1195,19 @@ test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and s
     )
     assert.equal(up3.status, 200)
     const etag3 = up3.headers.get("etag")!
+    assert.equal(kv.store.has(`openlist_s3mp_state:${uploadId}:2`), false)
+    assert.ok(kv.store.has(`openlist_s3mp_state:${uploadId}:3`))
 
-    // CompleteMultipartUpload (flushes only final 102,457 B tail with exact total size)
+    // CompleteMultipartUpload using Go encoding/xml style &#34; (rclone / aws-sdk-go),
+    // hex entity &#x22;, and weak ETag W/"..." formats!
     __clearSessionMemoryForTest()
-    const compXml = `<CompleteMultipartUpload>
-      <Part><PartNumber>1</PartNumber><ETag>${etag1}</ETag></Part>
-      <Part><PartNumber>2</PartNumber><ETag>${etag2}</ETag></Part>
-      <Part><PartNumber>3</PartNumber><ETag>${etag3}</ETag></Part>
+    const raw1 = etag1.replace(/^"+|"+$/g, "")
+    const raw2 = etag2.replace(/^"+|"+$/g, "")
+    const raw3 = etag3.replace(/^"+|"+$/g, "")
+    const compXml = `<CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+      <Part><ETag>&#34;${raw1}&#34;</ETag><PartNumber>1</PartNumber></Part>
+      <Part><ETag>&#x22;${raw2}&#x22;</ETag><PartNumber>2</PartNumber></Part>
+      <Part><ETag>W/&#34;${raw3}&#34;</ETag><PartNumber>3</PartNumber></Part>
     </CompleteMultipartUpload>`
     const compRes = await signedReq(
       app,
