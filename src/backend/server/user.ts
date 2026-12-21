@@ -2,6 +2,7 @@ import { Hono } from "hono"
 import { getDb, saveDb } from "../internal/model/db"
 import { verifyUserPassword } from "./auth"
 import { setUserPassword } from "../pkg/password"
+import { effectivePermission } from "../pkg/permission"
 import { verify } from "hono/jwt"
 import { getJwtSecret } from "./middlewares"
 import { listUserSshKeys, deleteUserSshKey } from "../internal/op/sshkey"
@@ -15,7 +16,7 @@ userRouter.get("/list", async (c) => {
     id: u.id,
     username: u.username,
     role: u.role,
-    permission: u.permission ?? 0,
+    permission: effectivePermission(u),
     base_path: u.base_path || "/",
     disabled: !!u.disabled,
     sso_id: u.sso_id || "",
@@ -58,7 +59,7 @@ userRouter.get("/get", async (c) => {
       username: user.username,
       password: "", // Never expose hashed password to client
       role: user.role,
-      permission: user.permission ?? 0,
+      permission: effectivePermission(user),
       base_path: user.base_path || "/",
       disabled: !!user.disabled,
       sso_id: user.sso_id || "",

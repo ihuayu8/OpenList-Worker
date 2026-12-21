@@ -1,5 +1,9 @@
 import { Hono, type Context } from "hono"
 import { sign, verify } from "hono/jwt"
+import {
+  ADMIN_FULL_PERMISSION,
+  effectivePermission,
+} from "../pkg/permission"
 import { getDb, saveDb } from "../internal/model/db"
 import {
   getJwtSecret,
@@ -345,7 +349,7 @@ export async function getOrInitUsers(envCtx: any) {
         username: "admin",
         password: "",
         role: 2,
-        permission: 0,
+        permission: ADMIN_FULL_PERMISSION,
         base_path: "/",
         disabled: false,
         sso_id: "",
@@ -689,7 +693,7 @@ export const meHandler = async (c: any) => {
       id: user.id,
       username: user.username,
       role: user.role,
-      permission: user.permission ?? 0,
+      permission: effectivePermission(user),
       base_path: user.base_path || "/",
       disabled: !!user.disabled,
       sso_id: user.sso_id || "",

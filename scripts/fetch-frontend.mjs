@@ -217,12 +217,16 @@ function patchManifestCredentials() {
  * 界面生成 AK/SK、配置 Bucket 映射并实时生效。
  */
 function enableS3SettingsInWorker() {
-  let patchedFiles = 0
+  let patchedS3Files = 0
+  let patchedToolbarFiles = 0
   const pending = [DEST]
   const patternAfter =
     /(to\s*:\s*["'`]\/@manage\/settings\/s3["'`]\s*,\s*backend\s*:\s*\[\s*["'`]go["'`])(\s*\])/g
   const patternBefore =
     /(backend\s*:\s*\[\s*["'`]go["'`])(\s*\]\s*,\s*to\s*:\s*["'`]\/@manage\/settings\/s3["'`])/g
+  // 右下角悬浮操作栏默认展开（上传 / 新建文件夹 / 新建文件立即可见；用户手动折叠后仍按 localStorage 记住）
+  const patternToolbar =
+    /defaultIsOpen\s*:\s*localStorage\.getItem\(\s*["'`]more-open["'`]\s*\)\s*===?\s*["'`]true["'`]/g
 
   while (pending.length > 0) {
     const current = pending.pop()
@@ -233,19 +237,40 @@ function enableS3SettingsInWorker() {
         pending.push(full)
       } else if (entry.isFile() && entry.name.endsWith(".js")) {
         const code = fs.readFileSync(full, "utf-8")
-        if (!code.includes("/@manage/settings/s3")) continue
-        let next = code.replace(patternAfter, '$1,"ts-worker"$2')
-        next = next.replace(patternBefore, '$1,"ts-worker"$2')
+        let next = code
+        if (code.includes("/@manage/settings/s3")) {
+          const s3Patched = next
+            .replace(patternAfter, '$1,"ts-worker"$2')
+            .replace(patternBefore, '$1,"ts-worker"$2')
+          if (s3Patched !== next) {
+            next = s3Patched
+            patchedS3Files++
+          }
+        }
+        if (code.includes("more-open")) {
+          const tbPatched = next.replace(
+            patternToolbar,
+            'defaultIsOpen:localStorage.getItem("more-open")!=="false"',
+          )
+          if (tbPatched !== next) {
+            next = tbPatched
+            patchedToolbarFiles++
+          }
+        }
         if (next !== code) {
           fs.writeFileSync(full, next)
-          patchedFiles++
         }
       }
     }
   }
-  if (patchedFiles > 0) {
+  if (patchedS3Files > 0) {
     console.log(
-      `  Enabled /@manage/settings/s3 for ts-worker in ${patchedFiles} frontend bundle(s)`,
+      `  Enabled /@manage/settings/s3 for ts-worker in ${patchedS3Files} frontend bundle(s)`,
+    )
+  }
+  if (patchedToolbarFiles > 0) {
+    console.log(
+      `  Default-expanded home upload/mkdir toolbar in ${patchedToolbarFiles} frontend bundle(s)`,
     )
   }
 }

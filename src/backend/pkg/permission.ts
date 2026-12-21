@@ -23,6 +23,23 @@ export const PermissionBit = {
   CUSTOMIZE_SHARE_ID: 15, // 1 << 15 = 32768
 } as const
 
+/**
+ * 管理员全量权限掩码（对齐 Go OpenList）。
+ *
+ * 官方前端 `UserMethods.can(user, bit)` 仅按位检查 `((user.permission >> bit) & 1) == 1`
+ * 而不单独判断 `role === ADMIN`；若管理员返回 `permission: 0`，前端会隐藏上传、
+ * 新建文件夹、新建文件、重命名、移动、复制、删除、分享等全部操作按钮。
+ */
+export const ADMIN_FULL_PERMISSION = 0xffffff
+
+export function effectivePermission(
+  user?: { role?: number; permission?: number } | null,
+): number {
+  if (!user) return 0
+  if (user.role === UserRole.ADMIN) return ADMIN_FULL_PERMISSION
+  return user.permission ?? 0
+}
+
 export interface UserPermissionObj {
   id?: number
   username?: string

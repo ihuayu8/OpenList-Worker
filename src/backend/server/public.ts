@@ -17,6 +17,7 @@ import {
   readFormat,
 } from "../internal/model/store/backend"
 import { setUserPassword } from "../pkg/password"
+import { ADMIN_FULL_PERMISSION } from "../pkg/permission"
 // 脱敏 / 截断：与全局 503 拦截（index.ts）共用同一套规则
 import { reasonLines, redact } from "./storage-error"
 
@@ -789,7 +790,7 @@ publicRouter.post("/init/setup", async (c) => {
       username,
       password: "",
       role: 2,
-      permission: 0,
+      permission: ADMIN_FULL_PERMISSION,
       base_path: "/",
       disabled: false,
       sso_id: "",

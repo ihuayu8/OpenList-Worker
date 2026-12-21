@@ -67,6 +67,7 @@ async function isStorageIndexDisabled(reqPath: string): Promise<boolean> {
 import {
   clampChunkSize,
   findReceivingSessionAsync,
+  hydrateSessionChunks,
   loadSession,
   MultipartSession,
   newUploadId,
@@ -449,9 +450,10 @@ fsRouter.post("/list", async (c) => {
       reqPath,
       requestContext,
     )
-    // write：用户写权限 + meta.write_users 白名单（对齐 Go common.CanWrite）
-    const writable = canWrite(user) && canWriteMeta(user, meta, reqPath)
+    // write：用户写权限（或 meta.write 开放上传）+ meta.write_users 白名单（对齐 Go common.CanWrite）
     const writeContentBypass = canWriteContentBypassUserPerms(meta, reqPath)
+    const writable =
+      (canWrite(user) || writeContentBypass) && canWriteMeta(user, meta, reqPath)
     // 下载签名（对齐 Go server/common.Sign + handles.isEncrypt）：
     //   目录不签名；sign_all（或 TS 扩展的 link_expiration）开启、
     //   或该目录被设了密码的 meta 覆盖时，为文件项签发 HMAC 签名。
@@ -802,16 +804,30 @@ function validateDirPath(p: any): string {
 
 fsRouter.post("/mkdir", async (c) => {
   const user = await getUserFromContext(c)
-  if (!canWrite(user)) return permissionDenied(c)
   const body = await c.req.json().catch(() => ({}))
-  const rawPath = body.path || "/"
+  const rawPath = String(body.path || "").trim()
+  if (!rawPath || rawPath === "/") {
+    return c.json(
+      { code: 400, message: "Directory path is required", data: null },
+      400,
+    )
+  }
   try {
     validateDirPath(rawPath)
   } catch (e: any) {
     return c.json({ code: 400, message: e.message, data: null }, 400)
   }
   const reqPath = getActualPath(user, rawPath)
-  if (await deniedByMetaWriteAcl(c, user, [reqPath])) return permissionDenied(c)
+  const { dir: parentDir, name: dirName } = splitUploadPath(reqPath)
+  if (!dirName) {
+    return c.json(
+      { code: 400, message: "Invalid directory name", data: null },
+      400,
+    )
+  }
+  if (!(await canUploadToPath(c, user, parentDir, reqPath))) {
+    return permissionDenied(c)
+  }
   const requestContext = getStorageRequestContext(c)
   try {
     await makeDirectory(reqPath, requestContext)
@@ -1715,6 +1731,7 @@ fsRouter.post("/multipart/init", async (c) => {
           name,
           size,
           md5,
+          chunkSize,
         )
       } catch (err: any) {
         // 驱动在当前运行模式下不支持分片（如旧版 R2 mock binding），优雅回退到流式上传
@@ -1801,6 +1818,21 @@ fsRouter.put("/multipart/chunk", async (c) => {
     const driver = await getDriver(resolved.storage!.driver, resolved.storage)
     if (typeof (driver as any).uploadPart !== "function") {
       throw new Error("storage does not support chunked upload")
+    }
+    // 顺序上传驱动（如 GoogleDrive Resumable Upload）：要求按 0, 1, 2... 顺序接收分片；
+    // 前端并发发送乱序分片时返回 409，前端会自动短暂退避并按序重传。
+    if ((driver as any).sequentialUpload === true) {
+      await hydrateSessionChunks(session, c.env, { forceRemote: true })
+      if (session.received.has(chunkIndex)) {
+        return c.json({ code: 200, message: "success", data: mpSnapshot(session) })
+      }
+      const snap = mpSnapshot(session)
+      if (chunkIndex > snap.frontier) {
+        return c.json(
+          { code: 409, message: "waiting for previous chunk", data: snap },
+          409,
+        )
+      }
     }
     // 单片上限必须按**实际收到的字节数**判定：Content-Length 可被省略或伪造。
     const body = await readBodyWithinLimit(c, true)

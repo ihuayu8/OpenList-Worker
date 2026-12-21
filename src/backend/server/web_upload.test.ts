@@ -15,6 +15,7 @@ import type {
 import { S3Driver } from "../drivers/s3/driver"
 import { md5 } from "../internal/seed/hashers"
 import { passwordStampOf } from "../pkg/password"
+import { meHandler } from "./auth"
 import { fsRouter } from "./fs"
 import { publicRouter } from "./public"
 
@@ -211,6 +212,7 @@ async function seedUploadEnv(
 
 function makeApp() {
   const app = new Hono()
+  app.get("/api/me", meHandler)
   app.route("/api/public", publicRouter)
   app.route("/api/fs", fsRouter)
   return app
@@ -679,4 +681,110 @@ test("S3Driver native multipart upload (createUploadSession / uploadPart / compl
   } finally {
     globalThis.fetch = origFetch
   }
+})
+
+test("/api/me returns full permission mask for admin even when persisted permission=0, and /fs/mkdir works", async () => {
+  const { env, r2 } = createEnv()
+  const guest = {
+    id: 2,
+    username: "guest",
+    password: "",
+    salt: "",
+    role: 1,
+    permission: 0,
+    base_path: "/",
+    disabled: false,
+    pwd_update_at: new Date().toISOString(),
+  }
+  await seedUploadEnv(env, {
+    users: [guest],
+    metas: [
+      {
+        id: 1,
+        path: "/r2/open-drop",
+        password: "secret",
+        p_sub: true,
+        write: true,
+        w_sub: true,
+        read_users: [],
+        read_users_sub: false,
+        write_users: [],
+        write_users_sub: false,
+        hide: "",
+        h_sub: false,
+        readme: "",
+        r_sub: false,
+        header: "",
+        header_sub: false,
+      },
+    ],
+  })
+  const app = makeApp()
+
+  // Admin persisted with permission=0 must still get all permission bits (write_content=bit 3, delete=bit 7, share=bit 14...)
+  const meRes = await app.request(
+    "/api/me",
+    { headers: { Authorization: ADMIN_TOKEN } },
+    env,
+  )
+  assert.equal(meRes.status, 200)
+  const meJson: any = await meRes.json()
+  assert.equal((meJson.data.permission >> 3) & 1, 1, "admin must have write_content bit")
+  assert.equal((meJson.data.permission >> 7) & 1, 1, "admin must have delete bit")
+  assert.equal((meJson.data.permission >> 14) & 1, 1, "admin must have share bit")
+
+  // Guest /fs/list on meta.write=true directory reports BOTH write:true and write_content_bypass:true
+  const listRes = await app.request(
+    "/api/fs/list",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: "/r2/open-drop", password: "secret" }),
+    },
+    env,
+  )
+  assert.equal(listRes.status, 200)
+  const listJson: any = await listRes.json()
+  assert.equal(listJson.data.write, true)
+  assert.equal(listJson.data.write_content_bypass, true)
+
+  // Admin POST /api/fs/mkdir creates directory
+  const mkdirAdmin = await app.request(
+    "/api/fs/mkdir",
+    {
+      method: "POST",
+      headers: {
+        Authorization: ADMIN_TOKEN,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ path: "/r2/new-folder" }),
+    },
+    env,
+  )
+  assert.equal(mkdirAdmin.status, 200)
+  assert.ok(r2.objects.has("new-folder/.openlist"))
+
+  // Guest mkdir on write_content_bypass dir: wrong password 403, right password 200
+  const mkdirBad = await app.request(
+    "/api/fs/mkdir",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Password: "wrong" },
+      body: JSON.stringify({ path: "/r2/open-drop/sub1" }),
+    },
+    env,
+  )
+  assert.equal(mkdirBad.status, 403)
+
+  const mkdirGuestOk = await app.request(
+    "/api/fs/mkdir",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Password: "secret" },
+      body: JSON.stringify({ path: "/r2/open-drop/sub1" }),
+    },
+    env,
+  )
+  assert.equal(mkdirGuestOk.status, 200)
+  assert.ok(r2.objects.has("open-drop/sub1/.openlist"))
 })

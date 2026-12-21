@@ -139,6 +139,9 @@ export class GoogleDrive implements StorageDriver {
     await this.client.copy(fileId, dstParentId, name)
   }
 
+  /** Google Drive Resumable Upload 要求按序上传分片 */
+  readonly sequentialUpload = true
+
   async put(
     _virtualPath: string,
     physicalPath: string,
@@ -147,5 +150,72 @@ export class GoogleDrive implements StorageDriver {
     const { parentId, name } =
       await this.client.resolveParentAndName(physicalPath)
     await this.client.putFile(parentId, name, content)
+  }
+
+  /**
+   * Google Drive 原生 Resumable 分片上传会话：
+   * session 为自包含 JSON（uploadUrl + totalSize + chunkSize），跨 Workers Isolate 无状态续传。
+   */
+  async createUploadSession(
+    _virtualDir: string,
+    physicalDir: string,
+    fileName: string,
+    fileSize = 0,
+    _md5 = "",
+    chunkSize = 0,
+  ): Promise<{ session: string; reuse?: boolean }> {
+    if (!Number.isFinite(fileSize) || fileSize <= 0 || chunkSize <= 0) {
+      throw new Error("GoogleDrive resumable upload requires known file size")
+    }
+    const parentId = await this.client.resolveFileId(physicalDir || "/")
+    const uploadUrl = await this.client.createResumableUpload(
+      parentId,
+      fileName,
+      fileSize,
+    )
+    return {
+      session: JSON.stringify({
+        uploadUrl,
+        totalSize: fileSize,
+        chunkSize,
+        mimeType: "application/octet-stream",
+      }),
+    }
+  }
+
+  async uploadPart(
+    session: string,
+    partNumber: number,
+    chunk: Uint8Array,
+  ): Promise<{ partMd5: string }> {
+    const parsed = JSON.parse(session) as {
+      uploadUrl: string
+      totalSize: number
+      chunkSize: number
+      mimeType: string
+    }
+    const offset = (partNumber - 1) * parsed.chunkSize
+    await this.client.uploadResumableChunk(
+      parsed.uploadUrl,
+      chunk,
+      offset,
+      parsed.totalSize,
+      parsed.mimeType,
+    )
+    return { partMd5: `${partNumber}:${offset}:${chunk.length}` }
+  }
+
+  async completeUploadSession(_session: string): Promise<void> {
+    // Google Drive 在最后一片 Content-Range 送达时已自动完成提交
+    this.client.clearPathCache()
+  }
+
+  async abortUploadSession(session: string): Promise<void> {
+    try {
+      const parsed = JSON.parse(session) as { uploadUrl?: string }
+      if (parsed.uploadUrl) {
+        await this.client.abortResumableUpload(parsed.uploadUrl)
+      }
+    } catch {}
   }
 }

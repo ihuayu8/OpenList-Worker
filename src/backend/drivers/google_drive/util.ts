@@ -248,6 +248,10 @@ export class GoogleDriveClient {
     return { Authorization: `Bearer ${this.accessToken}` }
   }
 
+  public clearPathCache(): void {
+    this.pathCache.clear()
+  }
+
   public async mkdir(parentId: string, name: string): Promise<void> {
     await this.request(`${GDRIVE_API}/files?supportsAllDrives=true`, {
       method: "POST",
@@ -258,6 +262,7 @@ export class GoogleDriveClient {
         mimeType: GOOGLE_DRIVE_FOLDER_MIME,
       }),
     })
+    this.pathCache.clear()
   }
 
   public async rename(fileId: string, newName: string): Promise<void> {
@@ -266,12 +271,14 @@ export class GoogleDriveClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: newName }),
     })
+    this.pathCache.clear()
   }
 
   public async remove(fileId: string): Promise<void> {
     await this.request(`${GDRIVE_API}/files/${fileId}?supportsAllDrives=true`, {
       method: "DELETE",
     })
+    this.pathCache.clear()
   }
 
   public async move(
@@ -289,6 +296,7 @@ export class GoogleDriveClient {
       headers: { "Content-Type": "application/json" },
       body: "{}",
     })
+    this.pathCache.clear()
   }
 
   public async copy(
@@ -315,72 +323,138 @@ export class GoogleDriveClient {
     const chunkSize = (this.addition.chunk_size || 5) * 1024 * 1024
 
     if (content.length <= chunkSize) {
-      // Simple upload (small files)
+      // Simple upload (small files) — 纯 Uint8Array 拼接，兼容无 Buffer 的边缘运行时
       const params = new URLSearchParams({
         uploadType: "multipart",
         supportsAllDrives: "true",
       })
       const boundary = `----GoogleDriveBoundary${Date.now()}`
       const metadata = JSON.stringify({ name: filename, parents: [parentId] })
-      const body =
-        `--${boundary}\r\nContent-Type: application/json\r\n\r\n${metadata}\r\n` +
-        `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`
-      const bodyBytes = Buffer.from(body)
-      const endBytes = Buffer.from(`\r\n--${boundary}--`)
-      const combined = Buffer.concat([bodyBytes, content, endBytes])
+      const encoder = new TextEncoder()
+      const headBytes = encoder.encode(
+        `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +
+          `--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
+      )
+      const tailBytes = encoder.encode(`\r\n--${boundary}--`)
+      const combined = new Uint8Array(
+        headBytes.length + content.length + tailBytes.length,
+      )
+      combined.set(headBytes, 0)
+      combined.set(content, headBytes.length)
+      combined.set(tailBytes, headBytes.length + content.length)
 
       await this.request(`${GDRIVE_UPLOAD_API}/files?${params.toString()}`, {
         method: "POST",
         headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
         body: combined,
       })
+      this.pathCache.clear()
     } else {
-      // Resumable upload (large files)
-      const params = new URLSearchParams({
-        uploadType: "resumable",
-        supportsAllDrives: "true",
-      })
-      await this.ensureToken()
-      const initRes = await fetch(
+      const uploadUrl = await this.createResumableUpload(
+        parentId,
+        filename,
+        content.length,
+        mimeType,
+      )
+
+      // Upload in chunks
+      let offset = 0
+      while (offset < content.length) {
+        const chunk = content.subarray(offset, offset + chunkSize)
+        await this.uploadResumableChunk(
+          uploadUrl,
+          chunk,
+          offset,
+          content.length,
+          mimeType,
+        )
+        offset += chunk.length
+      }
+      this.pathCache.clear()
+    }
+  }
+
+  public async createResumableUpload(
+    parentId: string,
+    filename: string,
+    totalSize: number,
+    mimeType = "application/octet-stream",
+  ): Promise<string> {
+    const params = new URLSearchParams({
+      uploadType: "resumable",
+      supportsAllDrives: "true",
+    })
+    await this.ensureToken()
+    let initRes = await fetch(
+      `${GDRIVE_UPLOAD_API}/files?${params.toString()}`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8",
+          "X-Upload-Content-Type": mimeType,
+          "X-Upload-Content-Length": String(totalSize),
+        },
+        body: JSON.stringify({ name: filename, parents: [parentId] }),
+      },
+    )
+    if (initRes.status === 401) {
+      await this.refreshAccessToken()
+      initRes = await fetch(
         `${GDRIVE_UPLOAD_API}/files?${params.toString()}`,
         {
           method: "POST",
           headers: {
             Authorization: `Bearer ${this.accessToken}`,
-            "Content-Type": "application/json",
+            "Content-Type": "application/json; charset=UTF-8",
             "X-Upload-Content-Type": mimeType,
-            "X-Upload-Content-Length": String(content.length),
+            "X-Upload-Content-Length": String(totalSize),
           },
           body: JSON.stringify({ name: filename, parents: [parentId] }),
         },
       )
-      if (!initRes.ok) {
-        throw new Error(
-          `[GoogleDrive] Resumable upload init failed: ${initRes.status}`,
-        )
-      }
-      const uploadUrl = initRes.headers.get("location")
-      if (!uploadUrl) throw new Error("[GoogleDrive] No upload URL returned")
-
-      // Upload in chunks
-      let offset = 0
-      while (offset < content.length) {
-        const chunk = content.slice(offset, offset + chunkSize)
-        const end = offset + chunk.length - 1
-        const putRes = await fetch(uploadUrl, {
-          method: "PUT",
-          headers: {
-            "Content-Range": `bytes ${offset}-${end}/${content.length}`,
-            "Content-Type": mimeType,
-          },
-          body: chunk,
-        })
-        if (!putRes.ok && putRes.status !== 308) {
-          throw new Error(`[GoogleDrive] Chunk upload failed: ${putRes.status}`)
-        }
-        offset += chunk.length
-      }
     }
+    if (!initRes.ok) {
+      const errText = await initRes.text().catch(() => "")
+      throw new Error(
+        `[GoogleDrive] Resumable upload init failed [${initRes.status}]: ${errText}`,
+      )
+    }
+    const uploadUrl = initRes.headers.get("location")
+    if (!uploadUrl) throw new Error("[GoogleDrive] No upload URL returned")
+    return uploadUrl
+  }
+
+  public async uploadResumableChunk(
+    uploadUrl: string,
+    chunk: Uint8Array,
+    offset: number,
+    totalSize: number,
+    mimeType = "application/octet-stream",
+  ): Promise<{ completed: boolean }> {
+    const end = offset + chunk.length - 1
+    const putRes = await fetch(uploadUrl, {
+      method: "PUT",
+      headers: {
+        "Content-Range": `bytes ${offset}-${end}/${totalSize}`,
+        "Content-Type": mimeType,
+      },
+      body: new Uint8Array(chunk),
+    })
+    if (putRes.status === 308) {
+      return { completed: false }
+    }
+    if (putRes.ok) {
+      return { completed: true }
+    }
+    const errText = await putRes.text().catch(() => "")
+    throw new Error(
+      `[GoogleDrive] Chunk upload failed [${putRes.status}]: ${errText}`,
+    )
+  }
+
+  public async abortResumableUpload(uploadUrl: string): Promise<void> {
+    await fetch(uploadUrl, { method: "DELETE" }).catch(() => {})
   }
 
   // ===================================================
