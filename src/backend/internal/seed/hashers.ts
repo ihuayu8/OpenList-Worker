@@ -464,10 +464,39 @@ export function createSHA256(): Promise<IHasher> {
   return Promise.resolve(new SHA256Hasher())
 }
 
-export async function md5(data: Uint8Array | string): Promise<string> {
+let webCryptoMd5Supported: boolean | null = null
+
+/**
+ * 计算 MD5 原始 16 字节摘要：
+ * - 在 Cloudflare Workers（workerd）上优先走原生 C++ BoringSSL `crypto.subtle.digest("MD5", data)`，
+ *   8 MiB 分片耗时从纯 JS ~60 ms 降至 < 2 ms，避免触发 Workers 免费版 10 ms CPU 上限（Error 1102 / 503）；
+ * - 在不支持 WebCrypto MD5 的运行时（Node.js / EdgeOne / 浏览器等）自动缓存探测结果并回退零分配纯 JS 实现。
+ */
+export async function md5Bytes(data: Uint8Array | string): Promise<Uint8Array> {
+  const bytes = toBytes(data)
+  if (
+    webCryptoMd5Supported !== false &&
+    typeof crypto !== "undefined" &&
+    typeof crypto.subtle?.digest === "function"
+  ) {
+    try {
+      const digest = await crypto.subtle.digest(
+        "MD5",
+        bytes as unknown as BufferSource,
+      )
+      webCryptoMd5Supported = true
+      return new Uint8Array(digest)
+    } catch {
+      webCryptoMd5Supported = false
+    }
+  }
   const hasher = new MD5Hasher()
-  hasher.update(toBytes(data))
-  return hasher.digest("hex") as string
+  hasher.update(bytes)
+  return hasher.digest("binary") as Uint8Array
+}
+
+export async function md5(data: Uint8Array | string): Promise<string> {
+  return bytesToHex(await md5Bytes(data))
 }
 
 export async function sha1(data: Uint8Array | string): Promise<string> {

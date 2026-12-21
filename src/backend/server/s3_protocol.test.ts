@@ -852,6 +852,8 @@ test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and s
   const gdriveRanges: string[] = []
   let patchMultipartCount = 0
   let streamingPutCalls = 0
+  let injectOncePart2Transient503 = true
+  let offsetProbeCalls = 0
 
   const extractMultipartPayload = (raw: Uint8Array, contentType: string): {
     meta: any
@@ -895,6 +897,16 @@ test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and s
       }
       streamingPutCalls++
       const range = headers.get("content-range") || ""
+      if (range === "bytes */*") {
+        offsetProbeCalls++
+        if (sess.receivedBytes > 0) {
+          return new Response(null, {
+            status: 308,
+            headers: { Range: `bytes=0-${sess.receivedBytes - 1}` },
+          })
+        }
+        return new Response(null, { status: 308 })
+      }
       gdriveRanges.push(range)
       const bodyBytes =
         init?.body instanceof Uint8Array
@@ -921,6 +933,12 @@ test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and s
         )
         sess.chunks.push(bodyBytes)
         sess.receivedBytes += bodyBytes.length
+        // Simulate transient upstream 503 AFTER Google Drive already committed Part 2's chunk:
+        // uploadResumableChunk must probe `bytes */*` and recognize those bytes are already committed!
+        if (start === 262144 && injectOncePart2Transient503) {
+          injectOncePart2Transient503 = false
+          return new Response("upstream transient error", { status: 503 })
+        }
         return new Response(null, { status: 308, headers: { Range: `bytes=0-${end}` } })
       }
 
@@ -1148,12 +1166,12 @@ test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and s
     assert.equal(up1.status, 200)
     const etag1 = up1.headers.get("etag")!
 
-    // KV part metadata record must remain tiny (< 1 KiB) and NOT contain buffered dataBase64;
-    // the ≤ 256 KiB streaming tail lives in its own state key and is pruned as parts advance.
-    const storedPart1Raw = kv.store.get(`openlist_s3mp_part:${uploadId}:1`) || ""
-    assert.ok(storedPart1Raw.length > 0 && storedPart1Raw.length < 1024)
-    assert.equal(storedPart1Raw.includes("dataBase64"), false)
-    assert.ok(kv.store.has(`openlist_s3mp_state:${uploadId}:1`))
+    // Sequential streaming mode stores everything atomically in openlist_s3mp_state:<id>:<N>
+    // (no separate openlist_s3mp_part key, cutting KV ops in half and eliminating split-brain).
+    assert.equal(kv.store.has(`openlist_s3mp_part:${uploadId}:1`), false)
+    const storedState1Raw = kv.store.get(`openlist_s3mp_state:${uploadId}:1`) || ""
+    assert.ok(storedState1Raw.length > 0 && storedState1Raw.length < 100 * 1024)
+    assert.equal(storedState1Raw.includes("dataBase64"), false)
 
     // Idempotent retry of Part 1 does NOT re-send to Google Drive
     const callsBeforeRetry = streamingPutCalls
@@ -1169,7 +1187,8 @@ test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and s
     assert.equal(up1Retry.headers.get("etag"), etag1)
     assert.equal(streamingPutCalls, callsBeforeRetry, "Idempotent Part 1 retry must not hit Google Drive again")
 
-    // Upload Part 2 (44 KiB + 300 KiB = 344 KiB → flushes 256 KiB, holds 88 KiB)
+    // Upload Part 2 (44 KiB + 300 KiB = 344 KiB → flushes 256 KiB, holds 88 KiB;
+    // also exercises `bytes */*` offset recovery after injected 503!)
     __clearSessionMemoryForTest()
     const up2 = await signedReq(
       app,
@@ -1180,9 +1199,37 @@ test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and s
     )
     assert.equal(up2.status, 200)
     const etag2 = up2.headers.get("etag")!
+    assert.equal(offsetProbeCalls, 1, "Google Drive transient 503 must trigger bytes */* offset recovery")
     // Old streaming state for Part 1 must be pruned once Part 2 advances (O(1) KV storage)
     assert.equal(kv.store.has(`openlist_s3mp_state:${uploadId}:1`), false)
     assert.ok(kv.store.has(`openlist_s3mp_state:${uploadId}:2`))
+
+    // Idempotent retry of Part 2 AFTER Part 1's state was pruned must still return 200 without re-uploading!
+    const callsBeforeP2Retry = streamingPutCalls
+    __clearSessionMemoryForTest()
+    const up2Retry = await signedReq(
+      app,
+      env,
+      "PUT",
+      `/s3/gd/streamed.bin?partNumber=2&uploadId=${encodeURIComponent(uploadId)}`,
+      p2,
+    )
+    assert.equal(up2Retry.status, 200)
+    assert.equal(up2Retry.headers.get("etag"), etag2)
+    assert.equal(streamingPutCalls, callsBeforeP2Retry)
+
+    // ListParts works on sequential atomic state
+    __clearSessionMemoryForTest()
+    const listPartsRes = await signedReq(
+      app,
+      env,
+      "GET",
+      `/s3/gd/streamed.bin?uploadId=${encodeURIComponent(uploadId)}`,
+    )
+    assert.equal(listPartsRes.status, 200)
+    const listPartsXml = await listPartsRes.text()
+    assert.match(listPartsXml, /<PartNumber>1<\/PartNumber>/)
+    assert.match(listPartsXml, /<PartNumber>2<\/PartNumber>/)
 
     // Upload Part 3 (88 KiB + 12,345 B = 102,457 B < 256 KiB → held as tail)
     __clearSessionMemoryForTest()

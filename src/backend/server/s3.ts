@@ -29,7 +29,7 @@ import {
   getNearestMeta,
 } from "../pkg/meta"
 import type { Meta } from "../pkg/meta"
-import { createMD5, md5 } from "../internal/seed/hashers"
+import { md5, md5Bytes } from "../internal/seed/hashers"
 import { sha256Hex } from "../drivers/s3/sigv4"
 import {
   deleteSessionJson,
@@ -130,6 +130,17 @@ interface S3MultipartPartRecord {
   lastModified: string
   /** 仅 buffered 模式使用（无原生分片驱动的小分片暂存，受 MAX_UPLOAD 约束） */
   dataBase64?: string
+}
+
+/**
+ * 顺序流式分片（如 GoogleDrive）的原子单键状态：
+ * 把当前上游续传会话（含 ≤256 KiB 尾块）与已上传分片元数据合并存放在单个键中，
+ * 每片仅 1 次 KV 写入并在推进后删除前一片旧键，杜绝多键裂脑、消除静默回退到 offset=0，
+ * 并让 CompleteMultipartUpload 仅需 1 次读取与 2 次清理即可收尾。
+ */
+interface S3SequentialState {
+  driverSession: string
+  parts: S3MultipartPartRecord[]
 }
 
 const s3MpMetaKey = (uploadId: string) => `${S3_MP_META_PREFIX}${uploadId}`
@@ -841,18 +852,17 @@ async function readVerifiedS3Body(
     }
   }
 
-  const hasher = await createMD5()
-  hasher.update(data)
-  const md5Bytes = hasher.digest("binary") as Uint8Array
+  // 优先走 Cloudflare Workers 原生 C++ WebCrypto MD5（8 MiB < 2 ms），不支持时自动回退零分配纯 JS 实现
+  const digestBytes = await md5Bytes(data)
   let md5Hex = ""
-  for (let i = 0; i < md5Bytes.length; i++) {
-    md5Hex += md5Bytes[i].toString(16).padStart(2, "0")
+  for (let i = 0; i < digestBytes.length; i++) {
+    md5Hex += digestBytes[i].toString(16).padStart(2, "0")
   }
 
   // 若客户端携带 Content-MD5，按 S3 规范严格校验
   const expectedContentMd5 = c.req.header("content-md5")?.trim()
   if (expectedContentMd5) {
-    const actualContentMd5 = bytesToBase64(md5Bytes)
+    const actualContentMd5 = bytesToBase64(digestBytes)
     if (actualContentMd5 !== expectedContentMd5) {
       return {
         ok: false,
@@ -2161,49 +2171,25 @@ async function handleUploadPart(
     )
   }
 
-  // 顺序流式驱动（如 GoogleDrive Resumable Upload）要求严格按 Part 1, 2, 3... 顺序推送：
-  // 若客户端并发提前发送后续分片，在读入请求体之前就返回可重试的 503 SlowDown，
-  // 既保护字节流顺序与内存，也让 rclone / AWS SDK 自动短暂退避后按序续传。
-  let activeDriverSession = session.driverSession
-  if (session.mode === "driver" && session.driverSession && session.sequential && partNumber > 1) {
-    const prevPart = await getSessionJson<S3MultipartPartRecord>(
-      s3MpPartKey(uploadId, partNumber - 1),
+  // ── 顺序流式驱动分支（如 GoogleDrive Resumable Upload）──────────────────────
+  // 采用单键原子状态（s3MpStateKey），每片仅 1 次写入 + 清理前一片旧键：
+  // 1) 先查本片是否已存在，保证网络重试时幂等返回 200（即使前一片旧键已被清理）；
+  // 2) 若前一片状态未就绪，在读取大请求体前立即返回可重试 503 SlowDown，绝不静默回退到 offset=0。
+  if (session.mode === "driver" && session.driverSession && session.sequential) {
+    const existingSelf = await getSessionJson<S3SequentialState>(
+      s3MpStateKey(uploadId, partNumber),
       c.env,
     )
-    if (!prevPart) {
-      return s3Error(
-        "SlowDown",
-        `Part ${partNumber} arrived before part ${partNumber - 1} completed. Upload parts sequentially (e.g. rclone --s3-upload-concurrency 1) or retry shortly.`,
-        503,
-        key,
-        c,
-        { "Retry-After": "1" },
+    if (existingSelf) {
+      const body = await readVerifiedS3Body(c, auth, true)
+      if (!body.ok) return body.response
+      const selfPart = existingSelf.parts?.find(
+        (p) => p.partNumber === partNumber,
       )
-    }
-    const prevState = await getSessionJson<{ driverSession?: string }>(
-      s3MpStateKey(uploadId, partNumber - 1),
-      c.env,
-    )
-    if (prevState?.driverSession) {
-      activeDriverSession = prevState.driverSession
-    } else if (prevPart.nextDriverSession) {
-      activeDriverSession = prevPart.nextDriverSession
-    }
-  }
-
-  const body = await readVerifiedS3Body(c, auth, true)
-  if (!body.ok) return body.response
-
-  // 顺序流式驱动的幂等重试保护：同内容重试直接返回 200，避免重复写入上游字节流
-  if (session.mode === "driver" && session.sequential) {
-    const existingPart = await getSessionJson<S3MultipartPartRecord>(
-      s3MpPartKey(uploadId, partNumber),
-      c.env,
-    )
-    if (existingPart) {
       if (
-        existingPart.etag === body.md5Hex &&
-        existingPart.size === body.data.length
+        selfPart &&
+        selfPart.etag === body.md5Hex &&
+        selfPart.size === body.data.length
       ) {
         return s3EmptyResponse(200, { ETag: `"${body.md5Hex}"` }, c)
       }
@@ -2215,15 +2201,112 @@ async function handleUploadPart(
         c,
       )
     }
+
+    let activeDriverSession = session.driverSession
+    let priorParts: S3MultipartPartRecord[] = []
+    if (partNumber > 1) {
+      const prevState = await getSessionJson<S3SequentialState>(
+        s3MpStateKey(uploadId, partNumber - 1),
+        c.env,
+      )
+      if (!prevState?.driverSession) {
+        return s3Error(
+          "SlowDown",
+          `Part ${partNumber} arrived before part ${partNumber - 1} completed. Upload parts sequentially (e.g. rclone --s3-upload-concurrency 1) or retry shortly.`,
+          503,
+          key,
+          c,
+          { "Retry-After": "1" },
+        )
+      }
+      activeDriverSession = prevState.driverSession
+      priorParts = Array.isArray(prevState.parts) ? prevState.parts : []
+    }
+
+    const body = await readVerifiedS3Body(c, auth, true)
+    if (!body.ok) return body.response
+
+    const ctx = getCtx(c)
+    try {
+      const parentDir =
+        session.virtualPath.lastIndexOf("/") > 0
+          ? session.virtualPath.slice(0, session.virtualPath.lastIndexOf("/"))
+          : "/"
+      const dirResolved = await resolvePath(parentDir, c.env)
+      if (dirResolved.isVirtual || !dirResolved.storage) {
+        return s3Error("InternalError", "Target storage not found", 500, key, c)
+      }
+      const driver: any = await getDriver(
+        dirResolved.storage.driver,
+        dirResolved.storage,
+      )
+      let driverTag = body.md5Hex
+      let nextDriverSession = activeDriverSession
+      try {
+        const res = await driver.uploadPart(
+          activeDriverSession,
+          partNumber,
+          body.data,
+        )
+        driverTag = res?.etag || res?.partMd5 || body.md5Hex
+        if (typeof res?.nextSession === "string" && res.nextSession) {
+          nextDriverSession = res.nextSession
+        }
+      } finally {
+        await flushPendingDriverState(
+          dirResolved.storage.driver,
+          dirResolved.storage,
+          driver,
+          ctx,
+        )
+      }
+
+      const partRecord: S3MultipartPartRecord = {
+        partNumber,
+        etag: body.md5Hex,
+        driverTag,
+        size: body.data.length,
+        lastModified: new Date().toISOString(),
+      }
+      const nextState: S3SequentialState = {
+        driverSession: nextDriverSession,
+        parts: [...priorParts, partRecord],
+      }
+      await putSessionJson(
+        s3MpStateKey(uploadId, partNumber),
+        nextState,
+        c.env,
+        S3_MP_TTL_MS,
+      )
+
+      if (partNumber > 1) {
+        const dropPrev = deleteSessionJson(
+          s3MpStateKey(uploadId, partNumber - 1),
+          c.env,
+        ).catch(() => {})
+        if (ctx.waitUntil) {
+          ctx.waitUntil(dropPrev)
+        } else {
+          await dropPrev
+        }
+      }
+
+      return s3EmptyResponse(200, { ETag: `"${body.md5Hex}"` }, c)
+    } catch (e: any) {
+      return s3Error("InternalError", safeErrorMessage(e), 500, key, c)
+    }
   }
+
+  // ── 并发原生分片（R2 / S3）与 buffered 回退分支 ──────────────────────────────
+  const body = await readVerifiedS3Body(c, auth, true)
+  if (!body.ok) return body.response
 
   const ctx = getCtx(c)
   try {
     let driverTag: string | undefined
-    let nextDriverSession: string | undefined
     let dataBase64: string | undefined
 
-    if (session.mode === "driver" && activeDriverSession) {
+    if (session.mode === "driver" && session.driverSession) {
       const parentDir =
         session.virtualPath.lastIndexOf("/") > 0
           ? session.virtualPath.slice(0, session.virtualPath.lastIndexOf("/"))
@@ -2238,14 +2321,11 @@ async function handleUploadPart(
       )
       try {
         const res = await driver.uploadPart(
-          activeDriverSession,
+          session.driverSession,
           partNumber,
           body.data,
         )
         driverTag = res?.etag || res?.partMd5 || body.md5Hex
-        if (typeof res?.nextSession === "string" && res.nextSession) {
-          nextDriverSession = res.nextSession
-        }
       } finally {
         await flushPendingDriverState(
           dirResolved.storage.driver,
@@ -2269,22 +2349,10 @@ async function handleUploadPart(
       dataBase64 = bytesToBase64(body.data)
     }
 
-    // 顺序流式驱动的续传状态（含 ≤256KiB 尾块）单独存于 s3MpStateKey，
-    // 写入当前片状态与分片记录后立即清理前一片的旧状态，保证全过程 KV 与 Complete 内存均为 O(1)。
-    if (session.sequential && nextDriverSession) {
-      await putSessionJson(
-        s3MpStateKey(uploadId, partNumber),
-        { driverSession: nextDriverSession },
-        c.env,
-        S3_MP_TTL_MS,
-      )
-    }
-
     const record: S3MultipartPartRecord = {
       partNumber,
       etag: body.md5Hex,
       driverTag,
-      nextDriverSession: session.sequential ? undefined : nextDriverSession,
       size: body.data.length,
       lastModified: new Date().toISOString(),
       dataBase64,
@@ -2295,18 +2363,6 @@ async function handleUploadPart(
       c.env,
       S3_MP_TTL_MS,
     )
-
-    if (session.sequential && nextDriverSession && partNumber > 1) {
-      const dropPrev = deleteSessionJson(
-        s3MpStateKey(uploadId, partNumber - 1),
-        c.env,
-      ).catch(() => {})
-      if (ctx.waitUntil) {
-        ctx.waitUntil(dropPrev)
-      } else {
-        await dropPrev
-      }
-    }
 
     return s3EmptyResponse(200, { ETag: `"${body.md5Hex}"` }, c)
   } catch (e: any) {
@@ -2377,14 +2433,36 @@ async function handleListParts(
     )
   }
 
-  const partKeys = await listSessionKeys(
-    `${S3_MP_PART_PREFIX}${uploadId}:`,
-    c.env,
-  )
   const parts: S3MultipartPartRecord[] = []
-  for (const pk of partKeys) {
-    const rec = await getSessionJson<S3MultipartPartRecord>(pk, c.env)
-    if (rec) parts.push(rec)
+  if (session.sequential) {
+    const stateKeys = await listSessionKeys(
+      `${S3_MP_STATE_PREFIX}${uploadId}:`,
+      c.env,
+    )
+    let latestKey = ""
+    let latestNum = 0
+    for (const sk of stateKeys) {
+      const num = Number.parseInt(sk.slice(`${S3_MP_STATE_PREFIX}${uploadId}:`.length), 10)
+      if (Number.isFinite(num) && num >= latestNum) {
+        latestNum = num
+        latestKey = sk
+      }
+    }
+    if (latestKey) {
+      const st = await getSessionJson<S3SequentialState>(latestKey, c.env)
+      if (Array.isArray(st?.parts)) {
+        parts.push(...st.parts)
+      }
+    }
+  } else {
+    const partKeys = await listSessionKeys(
+      `${S3_MP_PART_PREFIX}${uploadId}:`,
+      c.env,
+    )
+    for (const pk of partKeys) {
+      const rec = await getSessionJson<S3MultipartPartRecord>(pk, c.env)
+      if (rec) parts.push(rec)
+    }
   }
   parts.sort((a, b) => a.partNumber - b.partNumber)
 
@@ -2417,14 +2495,15 @@ async function cleanupS3Multipart(
   partNumbers: number[],
   env: any,
   includeList = false,
+  sequentialLastPart?: number,
 ): Promise<void> {
   const keySet = new Set<string>([s3MpMetaKey(uploadId)])
-  for (const pn of partNumbers) {
-    keySet.add(s3MpPartKey(uploadId, pn))
-  }
-  if (partNumbers.length > 0) {
-    const lastPn = partNumbers[partNumbers.length - 1]
-    keySet.add(s3MpStateKey(uploadId, lastPn))
+  if (sequentialLastPart !== undefined && sequentialLastPart > 0) {
+    keySet.add(s3MpStateKey(uploadId, sequentialLastPart))
+  } else {
+    for (const pn of partNumbers) {
+      keySet.add(s3MpPartKey(uploadId, pn))
+    }
   }
   if (includeList) {
     const [extraParts, extraStates] = await Promise.all([
@@ -2501,15 +2580,53 @@ async function handleCompleteMultipartUpload(
     }
   }
 
-  // 按客户端请求的 PartNumber 直接读取每片记录（不受 KV list 最终一致性影响）
-  const storedParts = await Promise.all(
-    requestedParts.map((rp) =>
-      getSessionJson<S3MultipartPartRecord>(
-        s3MpPartKey(uploadId, rp.partNumber),
-        c.env,
+  let storedParts: Array<S3MultipartPartRecord | null>
+  let sequentialFinalDriverSession: string | undefined
+
+  if (session.mode === "driver" && session.driverSession && session.sequential) {
+    // 顺序流式驱动要求分片从 1 开始严格连续，仅需 1 次单键读取即可校验全部分片并拿到最新尾块状态
+    for (let i = 0; i < requestedParts.length; i++) {
+      if (requestedParts[i].partNumber !== i + 1) {
+        return s3Error(
+          "InvalidPartOrder",
+          "Sequential multipart upload requires contiguous part numbers starting from 1.",
+          400,
+          key,
+          c,
+        )
+      }
+    }
+    const lastPn = requestedParts[requestedParts.length - 1].partNumber
+    const lastState = await getSessionJson<S3SequentialState>(
+      s3MpStateKey(uploadId, lastPn),
+      c.env,
+    )
+    if (!lastState?.driverSession || !Array.isArray(lastState.parts)) {
+      return s3Error(
+        "InvalidPart",
+        `Part ${lastPn} could not be found.`,
+        400,
+        key,
+        c,
+      )
+    }
+    sequentialFinalDriverSession = lastState.driverSession
+    const byNum = new Map<number, S3MultipartPartRecord>()
+    for (const p of lastState.parts) {
+      byNum.set(p.partNumber, p)
+    }
+    storedParts = requestedParts.map((rp) => byNum.get(rp.partNumber) ?? null)
+  } else {
+    // 按客户端请求的 PartNumber 直接读取每片记录（不受 KV list 最终一致性影响）
+    storedParts = await Promise.all(
+      requestedParts.map((rp) =>
+        getSessionJson<S3MultipartPartRecord>(
+          s3MpPartKey(uploadId, rp.partNumber),
+          c.env,
+        ),
       ),
-    ),
-  )
+    )
+  }
 
   for (let i = 0; i < requestedParts.length; i++) {
     const reqPart = requestedParts[i]
@@ -2539,19 +2656,6 @@ async function handleCompleteMultipartUpload(
 
   try {
     if (session.mode === "driver" && session.driverSession) {
-      if (session.sequential) {
-        for (let i = 0; i < validParts.length; i++) {
-          if (validParts[i].partNumber !== i + 1) {
-            return s3Error(
-              "InvalidPartOrder",
-              "Sequential multipart upload requires contiguous part numbers starting from 1.",
-              400,
-              key,
-              c,
-            )
-          }
-        }
-      }
       const parentDir =
         session.virtualPath.lastIndexOf("/") > 0
           ? session.virtualPath.slice(0, session.virtualPath.lastIndexOf("/"))
@@ -2570,20 +2674,8 @@ async function handleCompleteMultipartUpload(
           partNumber: p.partNumber,
           etag: p.driverTag || p.etag,
         }))
-        let finalDriverSession = session.driverSession
-        if (session.sequential) {
-          const lastPart = validParts[validParts.length - 1]
-          const lastState = lastPart
-            ? await getSessionJson<{ driverSession?: string }>(
-                s3MpStateKey(uploadId, lastPart.partNumber),
-                c.env,
-              )
-            : null
-          finalDriverSession =
-            lastState?.driverSession ||
-            lastPart?.nextDriverSession ||
-            session.driverSession
-        }
+        const finalDriverSession =
+          sequentialFinalDriverSession || session.driverSession
         await driver.completeUploadSession(
           finalDriverSession,
           partTags,
@@ -2639,6 +2731,10 @@ async function handleCompleteMultipartUpload(
       uploadId,
       validParts.map((p) => p.partNumber),
       c.env,
+      false,
+      session.sequential
+        ? validParts[validParts.length - 1]?.partNumber
+        : undefined,
     )
 
     const location = `${new URL(c.req.url).origin}/s3/${encodeURIComponent(bucket)}/${encodeS3KeyForUrl(key)}`

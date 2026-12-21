@@ -471,14 +471,55 @@ export class GoogleDriveClient {
     return uploadUrl
   }
 
+  private parseResumableCommitted(rangeHeader: string | null): number | null {
+    if (!rangeHeader) return null
+    const m = /bytes=0-(\d+)/i.exec(rangeHeader)
+    if (!m) return null
+    const end = Number.parseInt(m[1], 10)
+    return Number.isFinite(end) && end >= 0 ? end + 1 : null
+  }
+
+  /**
+   * 探测 Google Drive Resumable 会话当前实际已提交字节数：
+   * - 返回 `>= 0`：Google Drive 已安全接收 `[0, committed - 1]`，下一期待偏移为 `committed`；
+   * - 返回 `-1`：文件已经提交完成（200/201）；
+   * - 返回 `null`：会话不存在或探测失败。
+   */
+  public async queryResumableOffset(uploadUrl: string): Promise<number | null> {
+    try {
+      const res = await fetch(uploadUrl, {
+        method: "PUT",
+        headers: {
+          "Content-Range": "bytes */*",
+          "Content-Length": "0",
+        },
+      })
+      if (res.status === 308) {
+        const committed = this.parseResumableCommitted(res.headers.get("range"))
+        await res.body?.cancel?.().catch(() => {})
+        return committed ?? 0
+      }
+      if (res.ok) {
+        await res.body?.cancel?.().catch(() => {})
+        return -1
+      }
+      await res.body?.cancel?.().catch(() => {})
+      return null
+    } catch {
+      return null
+    }
+  }
+
   public async uploadResumableChunk(
     uploadUrl: string,
     chunk: Uint8Array,
     offset: number,
     totalSize: number | "*",
     mimeType = "application/octet-stream",
+    depth = 0,
   ): Promise<{ completed: boolean }> {
     const end = offset + chunk.length - 1
+    const targetCommitted = offset + chunk.length
     const totalLabel = totalSize === "*" ? "*" : String(totalSize)
     const putRes = await fetch(uploadUrl, {
       method: "PUT",
@@ -489,7 +530,23 @@ export class GoogleDriveClient {
       body: chunk as unknown as BodyInit,
     })
     if (putRes.status === 308) {
+      const committed = this.parseResumableCommitted(putRes.headers.get("range"))
       await putRes.body?.cancel?.().catch(() => {})
+      if (
+        committed !== null &&
+        committed > offset &&
+        committed < targetCommitted &&
+        depth < 3
+      ) {
+        return this.uploadResumableChunk(
+          uploadUrl,
+          chunk.subarray(committed - offset),
+          committed,
+          totalSize,
+          mimeType,
+          depth + 1,
+        )
+      }
       return { completed: false }
     }
     if (putRes.ok) {
@@ -497,6 +554,38 @@ export class GoogleDriveClient {
       return { completed: true }
     }
     const errText = await putRes.text().catch(() => "")
+    // 单片重试或上游抖动时，通过 `bytes */*` 探测 Google Drive 真实已收偏移自动对齐恢复
+    if (depth < 2) {
+      const committed = await this.queryResumableOffset(uploadUrl)
+      if (committed === -1) {
+        return { completed: true }
+      }
+      if (committed !== null) {
+        if (committed >= targetCommitted) {
+          return { completed: false }
+        }
+        if (committed > offset && committed < targetCommitted) {
+          return this.uploadResumableChunk(
+            uploadUrl,
+            chunk.subarray(committed - offset),
+            committed,
+            totalSize,
+            mimeType,
+            depth + 1,
+          )
+        }
+        if (committed === offset && putRes.status >= 500) {
+          return this.uploadResumableChunk(
+            uploadUrl,
+            chunk,
+            offset,
+            totalSize,
+            mimeType,
+            depth + 1,
+          )
+        }
+      }
+    }
     throw new Error(
       `[GoogleDrive] Chunk upload failed [${putRes.status}]: ${errText}`,
     )
@@ -511,6 +600,7 @@ export class GoogleDriveClient {
     tail: Uint8Array,
     uploadedBytes: number,
     mimeType = "application/octet-stream",
+    depth = 0,
   ): Promise<void> {
     const totalSize = uploadedBytes + tail.length
     const headers: Record<string, string> = {
@@ -530,6 +620,30 @@ export class GoogleDriveClient {
       return
     }
     const errText = await putRes.text().catch(() => "")
+    if (depth < 2) {
+      const committed = await this.queryResumableOffset(uploadUrl)
+      if (committed === -1) return
+      if (committed !== null && tail.length > 0) {
+        if (committed > uploadedBytes && committed < totalSize) {
+          return this.finishResumableUpload(
+            uploadUrl,
+            tail.subarray(committed - uploadedBytes),
+            committed,
+            mimeType,
+            depth + 1,
+          )
+        }
+        if (committed === uploadedBytes && putRes.status >= 500) {
+          return this.finishResumableUpload(
+            uploadUrl,
+            tail,
+            uploadedBytes,
+            mimeType,
+            depth + 1,
+          )
+        }
+      }
+    }
     throw new Error(
       `[GoogleDrive] Resumable finalize failed [${putRes.status}]: ${errText}`,
     )

@@ -18,8 +18,12 @@ interface CacheEntry {
 
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000 // 24 小时
 const MAX_L1_ENTRIES = 2000
-/** 超过此大小的序列化记录（如分片尾块或回退分片体）不常驻全局 L1，防止 Worker 128 MB 堆 OOM */
-const MAX_L1_VALUE_CHARS = 64 * 1024
+/**
+ * 超过此大小的序列化记录（如数 MB 级 buffered 回退分片体）不常驻全局 L1，防止 Worker 128 MB 堆 OOM；
+ * 设为 512 KiB 以允许单份顺序流式尾块（256 KiB Base64 ≈ 350 KB）命中同 Isolate L1，
+ * 避免紧邻分片间因 KV 最终一致性出现回源 miss（旧尾块在推进到下一片时会被立即删除）。
+ */
+const MAX_L1_VALUE_CHARS = 512 * 1024
 
 const memoryStore = new Map<string, CacheEntry>()
 
