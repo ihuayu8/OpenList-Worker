@@ -337,6 +337,69 @@ export class S3Driver implements StorageDriver {
     await this.client.putObject(remotePath, content)
   }
 
+  /**
+   * 原生 S3 分片上传会话：session 为自包含 JSON（key + uploadId），
+   * 支持 Cloudflare Workers 跨 Isolate 无状态续传与完成。
+   */
+  async createUploadSession(
+    _virtualDir: string,
+    physicalDir: string,
+    fileName: string,
+    _fileSize = 0,
+    _md5 = "",
+  ): Promise<{ session: string; reuse?: boolean }> {
+    await this.checkDogeToken()
+    const fullPhysical = joinPath(physicalDir || "/", fileName)
+    const remoteKey = this.getRemotePath(fullPhysical)
+    const uploadId = await this.client.createMultipartUpload(remoteKey)
+    return {
+      session: JSON.stringify({ key: remoteKey, uploadId }),
+    }
+  }
+
+  async uploadPart(
+    session: string,
+    partNumber: number,
+    chunk: Uint8Array,
+  ): Promise<{ partMd5: string; etag: string }> {
+    await this.checkDogeToken()
+    const parsed = JSON.parse(session) as { key: string; uploadId: string }
+    const etag = await this.client.uploadPart(
+      parsed.key,
+      parsed.uploadId,
+      partNumber,
+      chunk,
+    )
+    return { partMd5: etag, etag }
+  }
+
+  async completeUploadSession(
+    session: string,
+    partMd5s: string[],
+    structuredParts?: Array<{ partNumber: number; etag: string }>,
+  ): Promise<void> {
+    await this.checkDogeToken()
+    const parsed = JSON.parse(session) as { key: string; uploadId: string }
+    const parts =
+      structuredParts && structuredParts.length > 0
+        ? structuredParts
+        : partMd5s.map((etag, idx) => ({
+            partNumber: idx + 1,
+            etag,
+          }))
+    await this.client.completeMultipartUpload(
+      parsed.key,
+      parsed.uploadId,
+      parts,
+    )
+  }
+
+  async abortUploadSession(session: string): Promise<void> {
+    await this.checkDogeToken()
+    const parsed = JSON.parse(session) as { key: string; uploadId: string }
+    await this.client.abortMultipartUpload(parsed.key, parsed.uploadId)
+  }
+
   async getDirectUploadInfo(
     dstDir: string,
     fileName: string,

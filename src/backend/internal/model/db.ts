@@ -564,6 +564,22 @@ export const defaultDb = {
       group: 4,
       flag: 0,
     },
+    {
+      key: "multipart_enabled",
+      value: "true",
+      type: "bool",
+      help: "Enable multipart chunked upload in Web UI",
+      group: 4,
+      flag: 0,
+    },
+    {
+      key: "multipart_chunk_size",
+      value: "10",
+      type: "number",
+      help: "Multipart upload chunk size in MB (1-64, capped by MAX_UPPART)",
+      group: 4,
+      flag: 0,
+    },
 
     // Group 7: SSO
     {
@@ -696,6 +712,56 @@ export const defaultDb = {
       help: "LDAP Server Port",
       group: 8,
       flag: 0,
+    },
+
+    // Group 9: S3 (对齐 Go Group.S3 = 9 与官方前端 /@manage/settings/s3)
+    {
+      key: "s3_enable",
+      value: "true",
+      type: "bool",
+      help: "Enable S3-compatible object storage gateway at /s3",
+      group: 9,
+      flag: 1,
+    },
+    {
+      key: "s3_access_key_id",
+      value: "",
+      type: "string",
+      help: "S3 Access Key ID (fallback: S3_ACCESS_KEY_ID env)",
+      group: 9,
+      flag: 1,
+    },
+    {
+      key: "s3_secret_access_key",
+      value: "",
+      type: "string",
+      help: "S3 Secret Access Key (fallback: S3_SECRET_ACCESS_KEY env)",
+      group: 9,
+      flag: 1,
+    },
+    {
+      key: "s3_region",
+      value: "us-east-1",
+      type: "string",
+      help: "S3 Region returned by GetBucketLocation (fallback: S3_REGION env)",
+      group: 9,
+      flag: 1,
+    },
+    {
+      key: "s3_redirect",
+      value: "false",
+      type: "bool",
+      help: "Redirect S3 GetObject to upstream raw URL instead of streaming through Worker",
+      group: 9,
+      flag: 1,
+    },
+    {
+      key: "s3_buckets",
+      value: "[]",
+      type: "text",
+      help: 'S3 bucket mappings JSON, e.g. [{"name":"bucket","path":"/mount"}]; leave empty to expose root folders as buckets',
+      group: 9,
+      flag: 1,
     },
 
     // Group 10: TRAFFIC
@@ -1564,6 +1630,7 @@ const SENSITIVE_SETTING_KEYS = new Set([
   "sso_client_id",
   "ldap_bind_password",
   "ldap_bind_dn",
+  "s3_secret_access_key",
   "ocr_api",
   "handle_hook_after_writing",
 ])

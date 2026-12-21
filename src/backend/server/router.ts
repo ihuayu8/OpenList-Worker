@@ -296,7 +296,7 @@ export function setupRouter(app: Hono) {
     c.res.headers.set("X-Content-Type-Options", "nosniff")
     c.res.headers.set(
       "Content-Security-Policy",
-      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'",
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https:; media-src 'self' blob: https:; frame-ancestors 'none'",
     )
     c.res.headers.set(
       "Strict-Transport-Security",
@@ -335,9 +335,28 @@ export function setupRouter(app: Hono) {
         } catch {}
         return null
       },
-      allowHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
-      allowMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-      exposeHeaders: ["Content-Length", "Content-Type"],
+      allowHeaders: [
+        "Content-Type",
+        "Authorization",
+        "X-Requested-With",
+        "File-Path",
+        "As-Task",
+        "Overwrite",
+        "Password",
+        "Last-Modified",
+        "X-Upload-Id",
+        "X-Chunk-Index",
+        "X-File-Size",
+        "X-Chunk-Size",
+        "X-File-Md5",
+        "X-File-Sha1",
+        "X-File-Sha256",
+        "X-Seed-Formats",
+        "X-Seed-Hash-Matrix",
+        "X-Seed-Piece-Size",
+      ],
+      allowMethods: ["GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS"],
+      exposeHeaders: ["Content-Length", "Content-Type", "ETag"],
       maxAge: 600,
       credentials: true,
     }),

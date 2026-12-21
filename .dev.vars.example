@@ -31,6 +31,10 @@ ADMIN_PASS=
 # 留空表示仅允许同源请求。
 ALLOW_URLS=
 
+# S3 兼容协议网关（/s3/*）访问凭据（可选，也可在后台「设置 → S3」中在线生成保存）。
+S3_ACCESS_KEY_ID=
+S3_SECRET_ACCESS_KEY=
+
 # 传输种子元数据/请求体上限（字节），默认 10485760（10 MiB）。
 # 作用于 /seed/parse、/seed/convert、/seed/update、/seed/upload_parse。
 SEED_MAX_METADATA_SIZE=10485760

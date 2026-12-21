@@ -53,6 +53,27 @@ export interface R2RangeLike {
   suffix?: number
 }
 
+export interface R2UploadedPartLike {
+  partNumber: number
+  etag: string
+}
+
+export interface R2MultipartUploadLike {
+  readonly key: string
+  readonly uploadId: string
+  uploadPart(
+    partNumber: number,
+    value:
+      | ReadableStream
+      | ArrayBuffer
+      | ArrayBufferView
+      | string
+      | Blob,
+  ): Promise<R2UploadedPartLike>
+  abort(): Promise<void>
+  complete(uploadedParts: R2UploadedPartLike[]): Promise<R2ObjectLike>
+}
+
 export interface R2BucketLike {
   head(key: string): Promise<R2ObjectLike | null>
   get(
@@ -82,6 +103,13 @@ export interface R2BucketLike {
     cursor?: string
     limit?: number
   }): Promise<R2ListResultLike>
+  createMultipartUpload?(
+    key: string,
+    options?: {
+      httpMetadata?: { contentType?: string }
+    },
+  ): Promise<R2MultipartUploadLike>
+  resumeMultipartUpload?(key: string, uploadId: string): R2MultipartUploadLike
 }
 
 export interface R2ObjectLike {

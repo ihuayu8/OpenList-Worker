@@ -25,7 +25,7 @@
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
-    "run_worker_first": ["/", "/index.html"]
+    "run_worker_first": ["/", "/index.html", "/s3", "/s3/*", "/dav", "/dav/*"]
   },
 
   // ===========================================================================
@@ -77,6 +77,19 @@
     //
     // 分片上传单片大小上限，单位字节。默认 16777216（16MB）
     // "MAX_UPPART": "16777216",
+    //
+    // ── S3 兼容协议网关（/s3/*，与后台「设置 → S3」互通，数据库设置优先）────
+    // 是否启用 S3 网关（默认 true）
+    // "S3_ENABLE": "true",
+    // S3 区域名（默认 us-east-1）
+    // "S3_REGION": "us-east-1",
+    // GetObject 是否 302 跳转直链（默认 false，流式代理兼容 rclone/aws-cli/restic）
+    // "S3_REDIRECT": "false",
+    // Bucket 映射 JSON（留空自动暴露根目录下一级目录为桶），如 [{"name":"drive","path":"/onedrive"}]
+    // "S3_BUCKETS": "[]",
+    // S3 Access Key / Secret Key 建议作为 Secret 配置（见 .dev.vars.example）
+    // "S3_ACCESS_KEY_ID": "",
+    // "S3_SECRET_ACCESS_KEY": "",
     //
     // 前端静态资源 CDN 地址，需包含完整 dist（含 index.html），支持 $version 占位符
     // "ASSET_URLS": "https://registry.npmmirror.com/@openlist-frontend/openlist-frontend/$version/files/dist",

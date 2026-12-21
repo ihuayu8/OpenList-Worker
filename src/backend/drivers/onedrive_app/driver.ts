@@ -275,10 +275,13 @@ export class OnedriveAPP implements StorageDriver {
     }
   }
 
-  async getDirectUploadInfo(physicalPath: string) {
+  async getDirectUploadInfo(dstDir: string, fileName?: string) {
     if (!this.enable_direct_upload) {
       throw new Error("Direct upload is not enabled")
     }
-    return getDirectUploadInfo(this, physicalPath)
+    const fullPath = fileName
+      ? `${dstDir.replace(/\/+$/, "")}/${fileName}`.replace(/\/{2,}/g, "/")
+      : dstDir
+    return getDirectUploadInfo(this, fullPath)
   }
 }

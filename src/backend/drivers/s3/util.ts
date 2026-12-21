@@ -535,6 +535,80 @@ export class S3Client {
     }
   }
 
+  public async createMultipartUpload(
+    key: string,
+    contentType = "application/octet-stream",
+  ): Promise<string> {
+    const cleanKey = getKey(key, false)
+    const initUrl = this.getUrl(cleanKey, { uploads: "" })
+    const resp = await this.fetch("POST", initUrl, null, {
+      "content-type": contentType,
+    })
+    const text = await resp.text()
+    if (!resp.ok) {
+      throw parseS3Error(text, resp.status)
+    }
+    return parseInitiateMultipartUpload(text)
+  }
+
+  public async uploadPart(
+    key: string,
+    uploadId: string,
+    partNumber: number,
+    body: Uint8Array,
+  ): Promise<string> {
+    const cleanKey = getKey(key, false)
+    const partUrl = this.getUrl(cleanKey, {
+      partNumber: String(partNumber),
+      uploadId,
+    })
+    const resp = await this.fetch("PUT", partUrl, body)
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "")
+      throw parseS3Error(text, resp.status)
+    }
+    const rawEtag = (resp.headers.get("etag") || "").trim()
+    return rawEtag.replace(/^"+|"+$/g, "")
+  }
+
+  public async completeMultipartUpload(
+    key: string,
+    uploadId: string,
+    parts: Array<{ partNumber: number; etag: string }>,
+  ): Promise<void> {
+    const cleanKey = getKey(key, false)
+    const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber)
+    const completeUrl = this.getUrl(cleanKey, { uploadId })
+    const completeBody = [
+      "<CompleteMultipartUpload>",
+      ...sorted.map((p) => {
+        const cleanTag = String(p.etag || "").replace(/^"+|"+$/g, "")
+        return `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>"${cleanTag}"</ETag></Part>`
+      }),
+      "</CompleteMultipartUpload>",
+    ].join("")
+    const resp = await this.fetch("POST", completeUrl, completeBody, {
+      "content-type": "application/xml",
+    })
+    if (!resp.ok) {
+      const text = await resp.text().catch(() => "")
+      throw parseS3Error(text, resp.status)
+    }
+  }
+
+  public async abortMultipartUpload(
+    key: string,
+    uploadId: string,
+  ): Promise<void> {
+    const cleanKey = getKey(key, false)
+    const abortUrl = this.getUrl(cleanKey, { uploadId })
+    const resp = await this.fetch("DELETE", abortUrl)
+    if (!resp.ok && resp.status !== 404 && resp.status !== 204) {
+      const text = await resp.text().catch(() => "")
+      throw parseS3Error(text, resp.status)
+    }
+  }
+
   public async deleteObject(key: string): Promise<void> {
     const url = this.getUrl(key)
     const resp = await this.fetch("DELETE", url)

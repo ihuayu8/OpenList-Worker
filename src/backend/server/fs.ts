@@ -66,13 +66,13 @@ async function isStorageIndexDisabled(reqPath: string): Promise<boolean> {
 }
 import {
   clampChunkSize,
-  deleteSession,
-  findReceivingSession,
-  getSession,
+  findReceivingSessionAsync,
+  loadSession,
   MultipartSession,
   newUploadId,
-  pruneSessions,
-  putSession,
+  recordSessionChunk,
+  removeSession,
+  saveSession,
   snapshot as mpSnapshot,
 } from "../internal/upload/multipart"
 
@@ -523,34 +523,44 @@ fsRouter.post("/list", async (c) => {
       }
     }
 
-    // direct_upload_tools：从 storage 透传支持的直传工具列表（对齐 Go FsListResp）
-    // storage 不支持时为空数组，保持与 Go 响应结构兼容
+    // direct_upload_tools：从 storage 透传支持的直传工具列表（对齐 Go FsListResp 与官方前端 HttpDirect）
+    // storage 不支持或未启用 enable_direct_upload 时为空数组，避免前端展示必定失败的直传选项
     const directUploadTools: string[] = (() => {
       if (!storage) return []
       const tools: string[] = []
-      const driver = (storage as any)
-      // S3 系列驱动支持 s3_presigned 直传。
+      const driver = storage as any
+      let addition: any = driver.addition
+      try {
+        if (typeof addition === "string") addition = JSON.parse(addition)
+      } catch {
+        addition = {}
+      }
+      if (!addition || typeof addition !== "object") addition = {}
+      const directEnabled =
+        addition.enable_direct_upload === true ||
+        addition.enable_direct_upload === "true"
+
       // 必须按「归一化后的驱动名」判断（小写 + 去非字母数字）：驱动名里可能含
       // 空格（如 "Cloudflare R2"），拿原始字符串做 `^` 锚定正则会漏判。
       const normDriverName = String(driver.driver || "")
         .toLowerCase()
         .replace(/[^a-z0-9]/g, "")
       if (
-        /^(s3|minio|cos|oss|r2|b2|cfr2|cloudflarer2)/.test(normDriverName)
+        /^(s3|minio|cos|oss|r2|b2|cfr2|cloudflarer2|doge)/.test(normDriverName)
       ) {
         // Cloudflare R2 的例外：binding 模式没有预签名能力，直传必然失败，
         // 因此只在解析不到绑定（即实际会走 S3 兼容 API）时才宣告该工具。
-        let canSignDirectUpload = true
+        let canSignDirectUpload = directEnabled
         if (/^(r2|cfr2|cloudflarer2)$/.test(normDriverName)) {
-          let addition: any = driver.addition
-          try {
-            if (typeof addition === "string") addition = JSON.parse(addition)
-          } catch {
-            addition = {}
-          }
-          canSignDirectUpload = r2CanSignDirectUpload(addition, c.env)
+          canSignDirectUpload =
+            directEnabled && r2CanSignDirectUpload(addition, c.env)
         }
-        if (canSignDirectUpload) tools.push("s3_presigned")
+        if (canSignDirectUpload) {
+          tools.push("HttpDirect")
+          tools.push("s3_presigned")
+        }
+      } else if (/^onedrive/.test(normDriverName) && directEnabled) {
+        tools.push("HttpDirect")
       }
       // 驱动自声明的 direct_upload_tools 字段（驱动扩展点）
       if (Array.isArray(driver.direct_upload_tools)) {
@@ -957,9 +967,145 @@ fsRouter.post("/copy", async (c) => {
   }
 })
 
+/**
+ * Web 端上传统一权限判定（对齐 `/fs/list` 的 write / write_content_bypass 语义与 Go 版）：
+ * - 管理员直接放行；
+ * - 普通用户 / 访客：需持有 WRITE_CONTENT 权限位，或目标目录 meta 启用 write 开放上传；
+ * - 若目标目录有密码保护 / read_users / write_users，则必须同时通过校验（接受 Password 请求头）。
+ */
+async function canUploadToPath(
+  c: any,
+  user: any,
+  parentDir: string,
+  targetPath: string,
+): Promise<boolean> {
+  if (isAdmin(user)) return true
+  const password = c.req.header("Password") || ""
+  let meta: Meta | null = null
+  try {
+    meta = await getNearestMeta(parentDir, c.env)
+  } catch {
+    meta = null
+  }
+  if (meta) {
+    if (!canAccess(user, meta, parentDir, password)) return false
+    const bypass = canWriteContentBypassUserPerms(meta, parentDir)
+    if (!canWrite(user) && !bypass) return false
+  } else if (!canWrite(user)) {
+    return false
+  }
+  if (await deniedByMetaWriteAcl(c, user, [parentDir, targetPath])) {
+    return false
+  }
+  return true
+}
+
+/** Overwrite: false 时若目标已存在则返回 true（应拒绝上传，对齐 Go 版 403 file exists） */
+async function hasOverwriteConflict(
+  c: any,
+  targetPath: string,
+  requestContext: any,
+): Promise<boolean> {
+  const overwriteHeader = (c.req.header("Overwrite") || "").trim().toLowerCase()
+  if (overwriteHeader !== "false") return false
+  try {
+    const { item } = await getItem(targetPath, requestContext)
+    return Boolean(item)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * 文件夹上传自动创建不存在的中间目录（Web 端「上传文件夹」/ 拖拽目录会传入多级 File-Path）。
+ * 对象存储类驱动（S3 / R2 / MinIO / OSS / COS / B2）支持直接按 key 写入，跳过多余 mkdir。
+ */
+async function ensureUploadParentDirs(
+  targetPath: string,
+  requestContext: any,
+): Promise<void> {
+  const { dir } = splitUploadPath(targetPath)
+  if (!dir || dir === "/") return
+  try {
+    const resolved = await resolvePath(dir, requestContext?.env)
+    if (resolved.isVirtual || !resolved.storage) return
+    const normDriver = String(resolved.storage.driver || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "")
+    if (/^(s3|r2|cfr2|cloudflarer2|minio|oss|cos|b2|doge)$/.test(normDriver)) {
+      return
+    }
+    const mountPath =
+      "/" +
+      String(resolved.storage.mount_path || "")
+        .split("/")
+        .filter(Boolean)
+        .join("/")
+    if (dir === mountPath) return
+    const rel = dir.startsWith(mountPath + "/")
+      ? dir.slice(mountPath.length + 1)
+      : dir.replace(/^\/+/, "")
+    const segs = rel.split("/").filter(Boolean)
+    let current = mountPath === "/" ? "" : mountPath
+    for (const seg of segs) {
+      current = `${current}/${seg}`.replace(/\/{2,}/g, "/")
+      try {
+        await getItem(current, requestContext)
+      } catch {
+        try {
+          await makeDirectory(current, requestContext)
+        } catch {
+          // 并发建目录或驱动不支持 mkdir 时继续，由后续上传兜底
+        }
+      }
+    }
+  } catch {}
+}
+
+/** 尝试驱动级秒传（前端勾选「尝试秒传」时通过 X-File-Md5/Sha1/Sha256 传递哈希） */
+async function tryDriverRapidUpload(
+  c: any,
+  reqPath: string,
+  size: number,
+  requestContext: any,
+): Promise<boolean> {
+  const md5 = (c.req.header("X-File-Md5") || "").trim()
+  const sha1 = (c.req.header("X-File-Sha1") || "").trim()
+  const sha256 = (c.req.header("X-File-Sha256") || "").trim()
+  if (!md5 && !sha1 && !sha256) return false
+  try {
+    const resolved = await resolvePath(reqPath, requestContext?.env)
+    if (resolved.isVirtual || !resolved.storage) return false
+    const driver: any = await getDriver(
+      resolved.storage.driver,
+      resolved.storage,
+    )
+    const meta = { size, md5, sha1, sha256 }
+    try {
+      if (typeof driver.rapidUpload === "function") {
+        const res = await driver.rapidUpload(reqPath, resolved.physical!, meta)
+        if (res === true || res?.reuse || res?.success) return true
+      }
+      if (typeof driver.putRapid === "function") {
+        const res = await driver.putRapid(reqPath, resolved.physical!, meta)
+        if (res === true || res?.reuse || res?.success) return true
+      }
+    } finally {
+      await flushPendingDriverState(
+        resolved.storage.driver,
+        resolved.storage,
+        driver,
+        requestContext,
+      )
+    }
+  } catch {
+    // 秒传失败静默回退到常规上传
+  }
+  return false
+}
+
 fsRouter.put("/put", async (c) => {
   const user = await getUserFromContext(c)
-  if (!canWrite(user)) return permissionDenied(c)
   const rawPath = decodeURIComponent(c.req.header("File-Path") || "")
   if (!rawPath.trim()) {
     return c.json(
@@ -973,11 +1119,21 @@ fsRouter.put("/put", async (c) => {
     return c.json({ code: 400, message: e.message, data: null }, 400)
   }
   const reqPath = getActualPath(user, rawPath)
-  if (await deniedByMetaWriteAcl(c, user, [reqPath])) return permissionDenied(c)
+  const { dir: parentDir } = splitUploadPath(reqPath)
+  if (!(await canUploadToPath(c, user, parentDir, reqPath))) {
+    return permissionDenied(c)
+  }
   const requestContext = getStorageRequestContext(c)
+  if (await hasOverwriteConflict(c, reqPath, requestContext)) {
+    return c.json({ code: 403, message: "file exists", data: null }, 403)
+  }
   try {
     const body = await readBodyWithinLimit(c)
     if (!body.ok) return tooLargeResponse(c, body.limit)
+    await ensureUploadParentDirs(reqPath, requestContext)
+    if (await tryDriverRapidUpload(c, reqPath, body.buffer.length, requestContext)) {
+      return c.json({ code: 200, message: "success", data: null })
+    }
     await putItem(reqPath, body.buffer, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
@@ -987,7 +1143,6 @@ fsRouter.put("/put", async (c) => {
 
 fsRouter.put("/form", async (c) => {
   const user = await getUserFromContext(c)
-  if (!canWrite(user)) return permissionDenied(c)
   const rawPath = decodeURIComponent(c.req.header("File-Path") || "")
   if (!rawPath.trim()) {
     return c.json(
@@ -1001,8 +1156,21 @@ fsRouter.put("/form", async (c) => {
     return c.json({ code: 400, message: e.message, data: null }, 400)
   }
   const reqPath = getActualPath(user, rawPath)
-  if (await deniedByMetaWriteAcl(c, user, [reqPath])) return permissionDenied(c)
+  const { dir: parentDir } = splitUploadPath(reqPath)
+  if (!(await canUploadToPath(c, user, parentDir, reqPath))) {
+    return permissionDenied(c)
+  }
   const requestContext = getStorageRequestContext(c)
+  if (await hasOverwriteConflict(c, reqPath, requestContext)) {
+    return c.json({ code: 403, message: "file exists", data: null }, 403)
+  }
+  // 表单预检：先按 Content-Length 拦截明显超限的请求（预留 1MB multipart 边界头），
+  // 避免在 Workers 上把超大 multipart 整包读入内存导致 OOM
+  const max = getUploadSizeLimit(c, false)
+  const declaredLen = parseInt(c.req.header("Content-Length") || "0", 10)
+  if (declaredLen > max + 1024 * 1024) {
+    return tooLargeResponse(c, max)
+  }
   try {
     const form = await c.req.formData()
     const file = form.get("file")
@@ -1016,8 +1184,11 @@ fsRouter.put("/form", async (c) => {
     // 用 Uint8Array 而非 Buffer：ESA 边缘运行时没有全局 Buffer（Issue #169）
     const buffer = new Uint8Array(await (file as File).arrayBuffer())
     // multipart 的 Content-Length 只覆盖整个表单，仍需按文件实际字节复核
-    const max = getUploadSizeLimit(c, false)
     if (buffer.length > max) return tooLargeResponse(c, max)
+    await ensureUploadParentDirs(reqPath, requestContext)
+    if (await tryDriverRapidUpload(c, reqPath, buffer.length, requestContext)) {
+      return c.json({ code: 200, message: "success", data: null })
+    }
     await putItem(reqPath, buffer, requestContext)
     return c.json({ code: 200, message: "success", data: null })
   } catch (e: any) {
@@ -1345,7 +1516,7 @@ fsRouter.post("/link", async (c) => {
 
 fsRouter.post("/get_direct_upload_info", async (c) => {
   const user = await getUserFromContext(c)
-  if (!canWrite(user)) return permissionDenied(c)
+  if (!user || user.disabled) return permissionDenied(c)
   const { path, file_name, file_size } = await c.req.json().catch(() => ({}))
   // 对齐 Go FsGetDirectUploadInfo 的四重校验：
   //  1) file_name 必须是单层相对文件名（拒绝 / \ .. 与空值），否则可能签发
@@ -1361,11 +1532,9 @@ fsRouter.post("/get_direct_upload_info", async (c) => {
   }
   const dirPath = getActualPath(user, path || "/")
   const dstPath = dirPath === "/" ? `/${cleanName}` : `${dirPath}/${cleanName}`
-  const parentMeta = await getNearestMeta(dirPath, c.env)
-  if (!canWrite(user) && !canWriteContentBypassUserPerms(parentMeta, dirPath)) {
+  if (!(await canUploadToPath(c, user, dirPath, dstPath))) {
     return permissionDenied(c)
   }
-  if (await deniedByMetaWriteAcl(c, user, [dirPath])) return permissionDenied(c)
   // 挂载边界：目标文件与所在目录必须落在同一个存储挂载点内
   const normMount = (s: any) =>
     "/" + String(s?.mount_path || "").split("/").filter(Boolean).join("/")
@@ -1450,34 +1619,67 @@ function splitUploadPath(uploadPath: string): { dir: string; name: string } {
  * **用户私有状态**，只有创建者可续传/完成/查询。非本人会话一律按「不存在」
  * 处理，既不泄露其存在，也不允许跨用户续传。
  */
+function sessionOwnerIdOf(user: any): number | undefined {
+  if (!user) return undefined
+  if (typeof user.id === "number") return user.id
+  if (user.role === 2 && user.username === "api-token") return 0
+  return undefined
+}
+
 function sessionOwnedBy(session: any, user: any): boolean {
-  return Boolean(session) && session.owner_id !== undefined && session.owner_id === user?.id
+  const uid = sessionOwnerIdOf(user)
+  return (
+    Boolean(session) &&
+    session.owner_id !== undefined &&
+    uid !== undefined &&
+    session.owner_id === uid
+  )
 }
 
 fsRouter.post("/multipart/init", async (c) => {
   const user = await getUserFromContext(c)
-  if (!user || !canWrite(user)) return permissionDenied(c)
+  if (!user || user.disabled) return permissionDenied(c)
 
   const rawPath = decodeURIComponent(c.req.header("File-Path") || "")
   const size = parseInt(c.req.header("X-File-Size") || "0", 10)
   const rawChunk = parseInt(c.req.header("X-Chunk-Size") || "0", 10)
   const md5 = c.req.header("X-File-Md5") || ""
 
-  if (!rawPath.trim() || size <= 0) {
+  if (!rawPath.trim() || !Number.isFinite(size) || size < 0) {
     return c.json(
       { code: 400, message: "Missing File-Path / X-File-Size header", data: null },
       400,
     )
   }
+  try {
+    validateDirPath(rawPath)
+  } catch (e: any) {
+    return c.json({ code: 400, message: e.message, data: null }, 400)
+  }
 
   const { dir, name } = splitUploadPath(rawPath)
+  if (!name) {
+    return c.json({ code: 400, message: "Invalid upload filename", data: null }, 400)
+  }
   const actualDir = getActualPath(user, dir)
-  if (await deniedByMetaWriteAcl(c, user, [actualDir, `${actualDir}/${name}`.replace(/\/{2,}/g, "/")]))
+  const actualTarget = `${actualDir}/${name}`.replace(/\/{2,}/g, "/")
+  if (!(await canUploadToPath(c, user, actualDir, actualTarget))) {
     return permissionDenied(c)
+  }
   const requestContext = getStorageRequestContext(c)
 
+  if (await hasOverwriteConflict(c, actualTarget, requestContext)) {
+    return c.json({ code: 403, message: "file exists", data: null }, 403)
+  }
+
+  // 0 字节文件直接让前端回退到 StreamUpload（单次 PUT 完成）
+  if (size === 0) {
+    return c.json({ code: 200, message: "success", data: null })
+  }
+
   try {
-    const resolved = await resolvePath(actualDir)
+    await ensureUploadParentDirs(actualTarget, requestContext)
+    const resolved = await resolvePath(actualDir, c.env)
     if (resolved.isVirtual) {
       throw new Error("failed get storage: storage not found")
     }
@@ -1487,24 +1689,40 @@ fsRouter.post("/multipart/init", async (c) => {
       return c.json({ code: 200, message: "success", data: null })
     }
 
-    const chunkSize = clampChunkSize(rawChunk)
+    // 分片大小不得超过当前运行时允许的单片上限（MAX_UPPART，默认 16MB）
+    const chunkSize = clampChunkSize(rawChunk, getUploadSizeLimit(c, true))
     const totalChunks = Math.max(1, Math.ceil(size / chunkSize))
 
-    // 断点续传：同 owner + path+size 的未完成会话直接复用（按用户隔离）
+    // 断点续传：同 owner + path + size 的未完成会话直接复用（跨 Isolate 持久化查询）
+    const ownerId = sessionOwnerIdOf(user)
     let session: MultipartSession
     let resumed = false
-    const existing = findReceivingSession(rawPath, size, user.id)
+    const existing = await findReceivingSessionAsync(
+      rawPath,
+      size,
+      ownerId,
+      c.env,
+    )
     if (existing) {
       session = existing
       resumed = true
     } else {
-      const info = await (driver as any).createUploadSession(
-        actualDir,
-        resolved.physical!,
-        name,
-        size,
-        md5,
-      )
+      let info: any
+      try {
+        info = await (driver as any).createUploadSession(
+          actualDir,
+          resolved.physical!,
+          name,
+          size,
+          md5,
+        )
+      } catch (err: any) {
+        // 驱动在当前运行模式下不支持分片（如旧版 R2 mock binding），优雅回退到流式上传
+        if (/does not support chunked upload/i.test(String(err?.message || err))) {
+          return c.json({ code: 200, message: "success", data: null })
+        }
+        throw err
+      }
       session = {
         upload_id: newUploadId(),
         state: "receiving",
@@ -1517,7 +1735,7 @@ fsRouter.post("/multipart/init", async (c) => {
         driver_session: info?.session || "",
         partMd5s: new Array(totalChunks).fill(undefined),
         storage_driver: resolved.storage!.driver,
-        owner_id: user.id,
+        owner_id: ownerId,
         owner_root: getActualPath(user, "/"),
         created_at: Date.now(),
       }
@@ -1528,7 +1746,7 @@ fsRouter.post("/multipart/init", async (c) => {
           Array.from({ length: totalChunks }, (_, i) => i),
         )
       }
-      putSession(session)
+      await saveSession(session, c.env)
     }
     await flushPendingDriverState(
       resolved.storage!.driver,
@@ -1548,11 +1766,11 @@ fsRouter.post("/multipart/init", async (c) => {
 
 fsRouter.put("/multipart/chunk", async (c) => {
   const user = await getUserFromContext(c)
-  if (!canWrite(user)) return permissionDenied(c)
+  if (!user || user.disabled) return permissionDenied(c)
 
   const uploadId = c.req.header("X-Upload-Id") || ""
   const chunkIndex = parseInt(c.req.header("X-Chunk-Index") || "-1", 10)
-  const session = uploadId ? getSession(uploadId) : undefined
+  const session = uploadId ? await loadSession(uploadId, c.env) : undefined
 
   // 会话所有者校验：非本人会话按「不存在」处理（不泄露会话是否存在）
   if (!session || !sessionOwnedBy(session, user)) {
@@ -1560,6 +1778,12 @@ fsRouter.put("/multipart/chunk", async (c) => {
       { code: 404, message: "upload session not found", data: null },
       404,
     )
+  }
+  const { dir: chunkDir, name: chunkName } = splitUploadPath(session.path)
+  const actualChunkDir = getActualPath(user, chunkDir)
+  const actualChunkTarget = `${actualChunkDir}/${chunkName}`.replace(/\/{2,}/g, "/")
+  if (!(await canUploadToPath(c, user, actualChunkDir, actualChunkTarget))) {
+    return permissionDenied(c)
   }
   if (chunkIndex < 0 || chunkIndex >= session.total_chunks) {
     return c.json({ code: 400, message: "invalid X-Chunk-Index", data: null }, 400)
@@ -1572,17 +1796,13 @@ fsRouter.put("/multipart/chunk", async (c) => {
 
   const requestContext = getStorageRequestContext(c)
   try {
-    const resolved = await resolvePath(
-      getActualPath(user, splitUploadPath(session.path).dir),
-    )
+    const resolved = await resolvePath(actualChunkDir, c.env)
     if (resolved.isVirtual) throw new Error("failed get storage: storage not found")
     const driver = await getDriver(resolved.storage!.driver, resolved.storage)
     if (typeof (driver as any).uploadPart !== "function") {
       throw new Error("storage does not support chunked upload")
     }
     // 单片上限必须按**实际收到的字节数**判定：Content-Length 可被省略或伪造。
-    // 历史缺陷：此处只做 Content-Length 预检，省略该头即可绕过单片上限并把
-    // 整片内容读入内存。
     const body = await readBodyWithinLimit(c, true)
     if (!body.ok) return tooLargeResponse(c, body.limit, "Part")
     const buffer = body.buffer
@@ -1601,9 +1821,8 @@ fsRouter.put("/multipart/chunk", async (c) => {
         requestContext,
       )
     }
-    session.received.add(chunkIndex)
-    if (result?.partMd5) session.partMd5s[chunkIndex] = result.partMd5
-    putSession(session)
+    const partTag = result?.partMd5 || result?.etag
+    await recordSessionChunk(session, chunkIndex, partTag, c.env)
     return c.json({ code: 200, message: "success", data: mpSnapshot(session) })
   } catch (e: any) {
     return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
@@ -1612,34 +1831,67 @@ fsRouter.put("/multipart/chunk", async (c) => {
 
 fsRouter.post("/multipart/complete", async (c) => {
   const user = await getUserFromContext(c)
-  if (!canWrite(user)) return permissionDenied(c)
+  if (!user || user.disabled) return permissionDenied(c)
 
   const uploadId = c.req.header("X-Upload-Id") || ""
-  const session = uploadId ? getSession(uploadId) : undefined
+  // 强制从持久化层汇总所有 Isolate 写入的分片记录
+  const session = uploadId
+    ? await loadSession(uploadId, c.env, { withChunks: true, forceRemote: true })
+    : undefined
   if (!session || !sessionOwnedBy(session, user)) {
     return c.json(
       { code: 404, message: "upload session not found", data: null },
       404,
     )
   }
+  const { dir: compDir, name: compName } = splitUploadPath(session.path)
+  const actualCompDir = getActualPath(user, compDir)
+  const actualCompTarget = `${actualCompDir}/${compName}`.replace(/\/{2,}/g, "/")
+  if (!(await canUploadToPath(c, user, actualCompDir, actualCompTarget))) {
+    return permissionDenied(c)
+  }
   if (session.state === "completed") {
     return c.json({ code: 200, message: "success", data: mpSnapshot(session) })
   }
 
+  // 确认所有分片已齐备，避免缺片合并产生损坏文件
+  const missing: number[] = []
+  for (let i = 0; i < session.total_chunks; i++) {
+    if (!session.received.has(i)) missing.push(i)
+  }
+  if (missing.length > 0) {
+    return c.json(
+      {
+        code: 400,
+        message: `missing chunks: ${missing.slice(0, 10).join(",")}`,
+        data: mpSnapshot(session),
+      },
+      400,
+    )
+  }
+
   const requestContext = getStorageRequestContext(c)
   try {
-    const resolved = await resolvePath(
-      getActualPath(user, splitUploadPath(session.path).dir),
-    )
+    const resolved = await resolvePath(actualCompDir, c.env)
     if (resolved.isVirtual) throw new Error("failed get storage: storage not found")
     const driver = await getDriver(resolved.storage!.driver, resolved.storage)
     if (typeof (driver as any).completeUploadSession !== "function") {
       throw new Error("storage does not support chunked upload")
     }
+    const orderedTags: string[] = []
+    const structuredParts: Array<{ partNumber: number; etag: string }> = []
+    for (let i = 0; i < session.total_chunks; i++) {
+      const tag = session.partMd5s[i]
+      if (tag !== undefined) {
+        orderedTags.push(tag)
+        structuredParts.push({ partNumber: i + 1, etag: tag })
+      }
+    }
     try {
       await (driver as any).completeUploadSession(
         session.driver_session,
-        session.partMd5s.filter((x) => x !== undefined),
+        orderedTags,
+        structuredParts,
       )
     } finally {
       await flushPendingDriverState(
@@ -1650,15 +1902,56 @@ fsRouter.post("/multipart/complete", async (c) => {
       )
     }
     session.state = "completed"
-    putSession(session)
-    deleteSession(session.upload_id)
-    return c.json({ code: 200, message: "success", data: mpSnapshot(session) })
+    const finalSnap = mpSnapshot(session)
+    await removeSession(session.upload_id, session.total_chunks, c.env)
+    return c.json({ code: 200, message: "success", data: finalSnap })
   } catch (e: any) {
     session.state = "failed_permanent"
     session.error = safeErrorMessage(e)
-    putSession(session)
+    await saveSession(session, c.env)
     return c.json({ code: 500, message: safeErrorMessage(e), data: null }, 500)
   }
+})
+
+fsRouter.post("/multipart/abort", async (c) => {
+  const user = await getUserFromContext(c)
+  if (!user || user.disabled) return permissionDenied(c)
+
+  const uploadId =
+    c.req.header("X-Upload-Id") || c.req.query("upload_id") || ""
+  const session = uploadId ? await loadSession(uploadId, c.env) : undefined
+  if (!session || !sessionOwnedBy(session, user)) {
+    return c.json(
+      { code: 404, message: "upload session not found", data: null },
+      404,
+    )
+  }
+  const requestContext = getStorageRequestContext(c)
+  try {
+    const resolved = await resolvePath(
+      getActualPath(user, splitUploadPath(session.path).dir),
+      c.env,
+    )
+    if (!resolved.isVirtual && resolved.storage) {
+      const driver: any = await getDriver(
+        resolved.storage.driver,
+        resolved.storage,
+      )
+      if (typeof driver.abortUploadSession === "function" && session.driver_session) {
+        await driver.abortUploadSession(session.driver_session)
+      }
+      await flushPendingDriverState(
+        resolved.storage.driver,
+        resolved.storage,
+        driver,
+        requestContext,
+      )
+    }
+  } catch {
+    // 驱动侧中止失败仍清理本地会话状态
+  }
+  await removeSession(session.upload_id, session.total_chunks, c.env)
+  return c.json({ code: 200, message: "success", data: null })
 })
 
 fsRouter.get("/multipart/status", async (c) => {
@@ -1668,7 +1961,9 @@ fsRouter.get("/multipart/status", async (c) => {
     return c.json({ code: 401, message: "Unauthorized", data: null }, 401)
   }
   const uploadId = c.req.query("upload_id") || ""
-  const session = uploadId ? getSession(uploadId) : undefined
+  const session = uploadId
+    ? await loadSession(uploadId, c.env, { withChunks: true, forceRemote: true })
+    : undefined
   if (!session || !sessionOwnedBy(session, user)) {
     return c.json(
       { code: 404, message: "upload session not found", data: null },

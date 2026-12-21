@@ -14,11 +14,35 @@
       "destination": "/api/[...route]"
     },
     {
+      "source": "/s3",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/s3/(.*)",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/dav",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/dav/(.*)",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/@emby/(.*)",
+      "destination": "/api/[...route]"
+    },
+    {
+      "source": "/@rest/(.*)",
+      "destination": "/api/[...route]"
+    },
+    {
       "source": "/api/(.*)",
       "destination": "/api/[...route]"
     },
     {
-      "source": "/((?!api/|d/|sd/|p/).*)",
+      "source": "/((?!api/|d/|sd/|p/|s3(?:/|$)|dav(?:/|$)|@emby/|@rest/).*)",
       "destination": "/index.html"
     }
   ]

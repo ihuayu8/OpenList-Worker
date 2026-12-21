@@ -133,6 +133,7 @@ function replaceDist(src) {
   copyManifestToRoot()
   stampFrontendVersion(src)
   patchManifestCredentials()
+  enableS3SettingsInWorker()
   console.log(`✓ Frontend dist ready (${DEST})`)
 }
 
@@ -203,6 +204,48 @@ function patchManifestCredentials() {
   } catch (err) {
     console.warn(
       `  [fetch-frontend] patch manifest credentials skipped: ${err?.message || err}`,
+    )
+  }
+}
+
+/**
+ * 解锁官方前端在 ts-worker 模式下的「设置 → S3」页面（/@manage/settings/s3）。
+ *
+ * 背景：上游 OpenList-Frontend 在 sidemenu_items.tsx 中将 `/@manage/settings/s3`
+ * 标记为 `backend: ["go"]`。随着 Workers 后端完整补齐 S3 兼容协议（Group 9 设置
+ * 与 /s3/* 网关），此处在构建产物中放开 `ts-worker` 后端，使管理员可以直接在后台
+ * 界面生成 AK/SK、配置 Bucket 映射并实时生效。
+ */
+function enableS3SettingsInWorker() {
+  let patchedFiles = 0
+  const pending = [DEST]
+  const patternAfter =
+    /(to\s*:\s*["'`]\/@manage\/settings\/s3["'`]\s*,\s*backend\s*:\s*\[\s*["'`]go["'`])(\s*\])/g
+  const patternBefore =
+    /(backend\s*:\s*\[\s*["'`]go["'`])(\s*\]\s*,\s*to\s*:\s*["'`]\/@manage\/settings\/s3["'`])/g
+
+  while (pending.length > 0) {
+    const current = pending.pop()
+    if (!fs.existsSync(current)) continue
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const full = path.join(current, entry.name)
+      if (entry.isDirectory()) {
+        pending.push(full)
+      } else if (entry.isFile() && entry.name.endsWith(".js")) {
+        const code = fs.readFileSync(full, "utf-8")
+        if (!code.includes("/@manage/settings/s3")) continue
+        let next = code.replace(patternAfter, '$1,"ts-worker"$2')
+        next = next.replace(patternBefore, '$1,"ts-worker"$2')
+        if (next !== code) {
+          fs.writeFileSync(full, next)
+          patchedFiles++
+        }
+      }
+    }
+  }
+  if (patchedFiles > 0) {
+    console.log(
+      `  Enabled /@manage/settings/s3 for ts-worker in ${patchedFiles} frontend bundle(s)`,
     )
   }
 }

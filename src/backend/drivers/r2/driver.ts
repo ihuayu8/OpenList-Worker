@@ -625,6 +625,126 @@ export class R2Driver implements StorageDriver {
   }
 
   /**
+   * 原生 R2 分片上传会话（同时覆盖 Workers R2 binding 与 S3 API 模式）：
+   * binding 模式利用 R2 原生 `createMultipartUpload` / `resumeMultipartUpload`，
+   * 支持跨 Workers Isolate 无状态大文件上传。
+   */
+  async createUploadSession(
+    virtualDir: string,
+    physicalDir: string,
+    fileName: string,
+    fileSize = 0,
+    md5 = "",
+  ): Promise<{ session: string; reuse?: boolean }> {
+    if (this.resolveMode() === "api") {
+      this.requireApiConfig()
+      return await this.api().createUploadSession(
+        virtualDir,
+        physicalDir,
+        fileName,
+        fileSize,
+        md5,
+      )
+    }
+    const bucket = this.bucket()
+    if (
+      typeof bucket.createMultipartUpload !== "function" ||
+      typeof bucket.resumeMultipartUpload !== "function"
+    ) {
+      throw new Error("storage does not support chunked upload")
+    }
+    const fullPhysical = joinPath(physicalDir || "/", fileName)
+    const key = this.remoteKey(fullPhysical)
+    const upload = await bucket.createMultipartUpload(key, {
+      httpMetadata: { contentType: contentTypeOf(getBaseName(key)) },
+    })
+    return {
+      session: JSON.stringify({
+        mode: "binding",
+        key: upload.key || key,
+        uploadId: upload.uploadId,
+      }),
+    }
+  }
+
+  async uploadPart(
+    session: string,
+    partNumber: number,
+    chunk: Uint8Array,
+  ): Promise<{ partMd5: string; etag: string }> {
+    const parsed = JSON.parse(session) as {
+      mode?: string
+      key: string
+      uploadId: string
+    }
+    if (parsed.mode !== "binding" && this.resolveMode() === "api") {
+      this.requireApiConfig()
+      return await this.api().uploadPart(session, partNumber, chunk)
+    }
+    const bucket = this.bucket()
+    if (typeof bucket.resumeMultipartUpload !== "function") {
+      throw new Error("storage does not support chunked upload")
+    }
+    const upload = bucket.resumeMultipartUpload(parsed.key, parsed.uploadId)
+    const bytes = new Uint8Array(chunk)
+    const uploaded = await upload.uploadPart(partNumber, bytes)
+    const etag = String(uploaded.etag || "").replace(/^"+|"+$/g, "")
+    return { partMd5: etag, etag }
+  }
+
+  async completeUploadSession(
+    session: string,
+    partMd5s: string[],
+    structuredParts?: Array<{ partNumber: number; etag: string }>,
+  ): Promise<void> {
+    const parsed = JSON.parse(session) as {
+      mode?: string
+      key: string
+      uploadId: string
+    }
+    if (parsed.mode !== "binding" && this.resolveMode() === "api") {
+      this.requireApiConfig()
+      return await this.api().completeUploadSession(
+        session,
+        partMd5s,
+        structuredParts,
+      )
+    }
+    const bucket = this.bucket()
+    if (typeof bucket.resumeMultipartUpload !== "function") {
+      throw new Error("storage does not support chunked upload")
+    }
+    const upload = bucket.resumeMultipartUpload(parsed.key, parsed.uploadId)
+    const parts = (
+      structuredParts && structuredParts.length > 0
+        ? structuredParts
+        : partMd5s.map((etag, idx) => ({ partNumber: idx + 1, etag }))
+    )
+      .map((p) => ({
+        partNumber: p.partNumber,
+        etag: String(p.etag || "").replace(/^"+|"+$/g, ""),
+      }))
+      .sort((a, b) => a.partNumber - b.partNumber)
+    await upload.complete(parts)
+  }
+
+  async abortUploadSession(session: string): Promise<void> {
+    const parsed = JSON.parse(session) as {
+      mode?: string
+      key: string
+      uploadId: string
+    }
+    if (parsed.mode !== "binding" && this.resolveMode() === "api") {
+      this.requireApiConfig()
+      return await this.api().abortUploadSession(session)
+    }
+    const bucket = this.bucket()
+    if (typeof bucket.resumeMultipartUpload !== "function") return
+    const upload = bucket.resumeMultipartUpload(parsed.key, parsed.uploadId)
+    await upload.abort()
+  }
+
+  /**
    * 服务端流式读取（raw.ts 的 createReadStream 分支）：
    * binding 模式的下载主路径，支持 Range（offset/length 语义，与 S3 的
    * start/end 不同，必须转换）。
