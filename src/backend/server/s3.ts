@@ -110,6 +110,8 @@ interface S3MultipartSession {
   virtualPath: string
   mode: "driver" | "buffered"
   driverSession?: string
+  /** 驱动是否要求严格按 Part 1, 2, 3... 顺序流式追加（如 GoogleDrive Resumable Upload） */
+  sequential?: boolean
   storageDriver?: string
   contentType?: string
   ownerId: number
@@ -121,6 +123,8 @@ interface S3MultipartPartRecord {
   partNumber: number
   etag: string // 32-char lowercase md5 hex (unquoted)
   driverTag?: string // driver-returned partMd5/ETag for completeUploadSession
+  /** 顺序流式驱动（如 GoogleDrive）在写完本片后产出的最新续传会话快照 */
+  nextDriverSession?: string
   size: number
   lastModified: string
   /** 仅 buffered 模式使用（无原生分片驱动的小分片暂存，受 MAX_UPLOAD 约束） */
@@ -159,18 +163,18 @@ function encodeS3KeyForUrl(key: string): string {
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let bin = ""
-  const step = 0x8000
+  if (bytes.length === 0) return ""
+  const parts: string[] = []
+  const step = 0x4000
   for (let i = 0; i < bytes.length; i += step) {
-    const slice = bytes.subarray(i, i + step)
-    for (let j = 0; j < slice.length; j++) {
-      bin += String.fromCharCode(slice[j])
-    }
+    const slice = bytes.subarray(i, Math.min(i + step, bytes.length))
+    parts.push(String.fromCharCode(...slice))
   }
-  return btoa(bin)
+  return btoa(parts.join(""))
 }
 
 function base64ToBytes(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0)
   const bin = atob(b64)
   const out = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i++) {
@@ -263,6 +267,7 @@ function s3Error(
   status: number,
   resource?: string,
   c?: any,
+  extraHeaders: Record<string, string> = {},
 ): Response {
   const reqId = makeRequestId()
   const resTag = resource ? `<Resource>${xmlEscape(resource)}</Resource>` : ""
@@ -271,6 +276,7 @@ function s3Error(
   const headers = new Headers({
     "Content-Type": "application/xml; charset=utf-8",
     "x-amz-request-id": reqId,
+    ...extraHeaders,
   })
   applyS3CorsHeaders(headers, c)
   return new Response(xml, { status, headers })
@@ -696,10 +702,12 @@ async function computeItemETag(item: any, virtualPath: string): Promise<string> 
       return `"${clean.toLowerCase()}"`
     }
   }
+  // 底层存储未提供真实内容 MD5 时，追加 `-0` 标明为非内容 MD5 的合成实体标签，
+  // 防止 rclone / aws-cli 按 S3 规范将其误当作内容 MD5 校验后判定传输损坏并删除对象。
   const synthetic = await md5(
     `${virtualPath}:${item?.size || 0}:${item?.modified || ""}`,
   )
-  return `"${synthetic}"`
+  return `"${synthetic}-0"`
 }
 
 /**
@@ -1997,6 +2005,7 @@ async function handleCreateMultipartUpload(
 
     let mode: "driver" | "buffered" = "buffered"
     let driverSession: string | undefined
+    let sequential = false
     const declaredSize = Number.parseInt(
       c.req.header("x-amz-meta-filesize") || "0",
       10,
@@ -2007,7 +2016,7 @@ async function handleCreateMultipartUpload(
       typeof driver.uploadPart === "function" &&
       typeof driver.completeUploadSession === "function"
     ) {
-      // S3 / R2 等支持不定长分片上传的驱动直接原生桥接，突破单机内存限制
+      // S3 / R2 / GoogleDrive 等支持不定长流式分片上传的驱动直接原生桥接，突破单机内存与 100MB 限制
       try {
         const info = await driver.createUploadSession(
           parentDir,
@@ -2015,10 +2024,12 @@ async function handleCreateMultipartUpload(
           fileName,
           Number.isFinite(declaredSize) && declaredSize > 0 ? declaredSize : 0,
           "",
+          0,
         )
         if (info?.session) {
           mode = "driver"
           driverSession = String(info.session)
+          sequential = driver.sequentialUpload === true
         }
         await flushPendingDriverState(
           dirResolved.storage.driver,
@@ -2029,6 +2040,7 @@ async function handleCreateMultipartUpload(
       } catch {
         // 某些网盘驱动要求预先提供精确文件大小（如 189/weiyun），回退到 buffered 模式
         mode = "buffered"
+        sequential = false
       }
     }
 
@@ -2040,6 +2052,7 @@ async function handleCreateMultipartUpload(
       virtualPath,
       mode,
       driverSession,
+      sequential,
       storageDriver: dirResolved.storage.driver,
       contentType: c.req.header("content-type") || contentTypeForPath(virtualPath),
       ownerId: auth.user.id ?? 0,
@@ -2109,15 +2122,63 @@ async function handleUploadPart(
     )
   }
 
+  // 顺序流式驱动（如 GoogleDrive Resumable Upload）要求严格按 Part 1, 2, 3... 顺序推送：
+  // 若客户端并发提前发送后续分片，在读入请求体之前就返回可重试的 503 SlowDown，
+  // 既保护字节流顺序与内存，也让 rclone / AWS SDK 自动短暂退避后按序续传。
+  let activeDriverSession = session.driverSession
+  if (session.mode === "driver" && session.driverSession && session.sequential && partNumber > 1) {
+    const prevPart = await getSessionJson<S3MultipartPartRecord>(
+      s3MpPartKey(uploadId, partNumber - 1),
+      c.env,
+    )
+    if (!prevPart) {
+      return s3Error(
+        "SlowDown",
+        `Part ${partNumber} arrived before part ${partNumber - 1} completed. Upload parts sequentially (e.g. rclone --s3-upload-concurrency 1) or retry shortly.`,
+        503,
+        key,
+        c,
+        { "Retry-After": "1" },
+      )
+    }
+    if (prevPart.nextDriverSession) {
+      activeDriverSession = prevPart.nextDriverSession
+    }
+  }
+
   const body = await readVerifiedS3Body(c, auth, true)
   if (!body.ok) return body.response
+
+  // 顺序流式驱动的幂等重试保护：同内容重试直接返回 200，避免重复写入上游字节流
+  if (session.mode === "driver" && session.sequential) {
+    const existingPart = await getSessionJson<S3MultipartPartRecord>(
+      s3MpPartKey(uploadId, partNumber),
+      c.env,
+    )
+    if (existingPart) {
+      if (
+        existingPart.etag === body.md5Hex &&
+        existingPart.size === body.data.length
+      ) {
+        return s3EmptyResponse(200, { ETag: `"${body.md5Hex}"` }, c)
+      }
+      return s3Error(
+        "InvalidPart",
+        `Part ${partNumber} was already uploaded with different content.`,
+        409,
+        key,
+        c,
+      )
+    }
+  }
 
   const ctx = getCtx(c)
   try {
     let driverTag: string | undefined
+    let nextDriverSession: string | undefined
     let dataBase64: string | undefined
 
-    if (session.mode === "driver" && session.driverSession) {
+    if (session.mode === "driver" && activeDriverSession) {
       const parentDir =
         session.virtualPath.lastIndexOf("/") > 0
           ? session.virtualPath.slice(0, session.virtualPath.lastIndexOf("/"))
@@ -2132,11 +2193,14 @@ async function handleUploadPart(
       )
       try {
         const res = await driver.uploadPart(
-          session.driverSession,
+          activeDriverSession,
           partNumber,
           body.data,
         )
         driverTag = res?.etag || res?.partMd5 || body.md5Hex
+        if (typeof res?.nextSession === "string" && res.nextSession) {
+          nextDriverSession = res.nextSession
+        }
       } finally {
         await flushPendingDriverState(
           dirResolved.storage.driver,
@@ -2164,6 +2228,7 @@ async function handleUploadPart(
       partNumber,
       etag: body.md5Hex,
       driverTag,
+      nextDriverSession,
       size: body.data.length,
       lastModified: new Date().toISOString(),
       dataBase64,
@@ -2283,13 +2348,16 @@ async function cleanupS3Multipart(
   uploadId: string,
   partNumbers: number[],
   env: any,
+  includeList = false,
 ): Promise<void> {
   const keySet = new Set<string>([s3MpMetaKey(uploadId)])
   for (const pn of partNumbers) {
     keySet.add(s3MpPartKey(uploadId, pn))
   }
-  const extraKeys = await listSessionKeys(`${S3_MP_PART_PREFIX}${uploadId}:`, env)
-  for (const k of extraKeys) keySet.add(k)
+  if (includeList) {
+    const extraKeys = await listSessionKeys(`${S3_MP_PART_PREFIX}${uploadId}:`, env)
+    for (const k of extraKeys) keySet.add(k)
+  }
   await Promise.all(Array.from(keySet).map((k) => deleteSessionJson(k, env)))
 }
 
@@ -2398,6 +2466,19 @@ async function handleCompleteMultipartUpload(
 
   try {
     if (session.mode === "driver" && session.driverSession) {
+      if (session.sequential) {
+        for (let i = 0; i < validParts.length; i++) {
+          if (validParts[i].partNumber !== i + 1) {
+            return s3Error(
+              "InvalidPartOrder",
+              "Sequential multipart upload requires contiguous part numbers starting from 1.",
+              400,
+              key,
+              c,
+            )
+          }
+        }
+      }
       const parentDir =
         session.virtualPath.lastIndexOf("/") > 0
           ? session.virtualPath.slice(0, session.virtualPath.lastIndexOf("/"))
@@ -2416,8 +2497,12 @@ async function handleCompleteMultipartUpload(
           partNumber: p.partNumber,
           etag: p.driverTag || p.etag,
         }))
+        const finalDriverSession =
+          (session.sequential
+            ? validParts[validParts.length - 1]?.nextDriverSession
+            : undefined) || session.driverSession
         await driver.completeUploadSession(
-          session.driverSession,
+          finalDriverSession,
           partTags,
           structuredParts,
         )
@@ -2532,7 +2617,7 @@ async function handleAbortMultipartUpload(
     }
   }
 
-  await cleanupS3Multipart(uploadId, [], c.env)
+  await cleanupS3Multipart(uploadId, [], c.env, true)
   return s3EmptyResponse(204, {}, c)
 }
 

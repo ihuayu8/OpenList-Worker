@@ -91,9 +91,13 @@ for (let i = 0; i < 64; i++) {
   MD5_K.push(Math.floor(Math.abs(Math.sin(i + 1)) * 0x100000000))
 }
 
-function md5Process(state: Int32Array, block: Uint8Array): void {
-  const w = new Array<number>(16)
-  for (let i = 0; i < 16; i++) w[i] = readUint32LE(block, i * 4)
+function md5Process(
+  state: Int32Array,
+  data: Uint8Array,
+  offset: number,
+  w: Uint32Array,
+): void {
+  for (let i = 0; i < 16; i++) w[i] = readUint32LE(data, offset + i * 4)
   let a = state[0]
   let b = state[1]
   let c = state[2]
@@ -129,6 +133,7 @@ function md5Process(state: Int32Array, block: Uint8Array): void {
 class MD5Hasher implements IHasher {
   private readonly state = new Int32Array(4)
   private readonly buffer = new Uint8Array(64)
+  private readonly w = new Uint32Array(16)
   private bufferLen = 0
   private totalLen = 0
 
@@ -156,12 +161,12 @@ class MD5Hasher implements IHasher {
       this.bufferLen += take
       offset = take
       if (this.bufferLen === 64) {
-        md5Process(this.state, this.buffer)
+        md5Process(this.state, this.buffer, 0, this.w)
         this.bufferLen = 0
       }
     }
     while (offset + 64 <= data.length) {
-      md5Process(this.state, data.subarray(offset, offset + 64))
+      md5Process(this.state, data, offset, this.w)
       offset += 64
     }
     if (offset < data.length) {
@@ -182,7 +187,7 @@ class MD5Hasher implements IHasher {
     writeBitLengthLE(padded, fullLen - 8, this.totalLen)
     const state = new Int32Array(this.state)
     for (let offset = 0; offset < fullLen; offset += 64) {
-      md5Process(state, padded.subarray(offset, offset + 64))
+      md5Process(state, padded, offset, this.w)
     }
     const out = new Uint8Array(16)
     writeUint32LE(out, 0, state[0])
@@ -198,9 +203,13 @@ class MD5Hasher implements IHasher {
   }
 }
 
-function sha1Process(state: Int32Array, block: Uint8Array): void {
-  const w = new Array<number>(80)
-  for (let i = 0; i < 16; i++) w[i] = readUint32BE(block, i * 4)
+function sha1Process(
+  state: Int32Array,
+  data: Uint8Array,
+  offset: number,
+  w: Int32Array,
+): void {
+  for (let i = 0; i < 16; i++) w[i] = readUint32BE(data, offset + i * 4) | 0
   for (let i = 16; i < 80; i++) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1)
   let a = state[0]
   let b = state[1]
@@ -240,6 +249,7 @@ function sha1Process(state: Int32Array, block: Uint8Array): void {
 class SHA1Hasher implements IHasher {
   private readonly state = new Int32Array(5)
   private readonly buffer = new Uint8Array(64)
+  private readonly w = new Int32Array(80)
   private bufferLen = 0
   private totalLen = 0
 
@@ -268,12 +278,12 @@ class SHA1Hasher implements IHasher {
       this.bufferLen += take
       offset = take
       if (this.bufferLen === 64) {
-        sha1Process(this.state, this.buffer)
+        sha1Process(this.state, this.buffer, 0, this.w)
         this.bufferLen = 0
       }
     }
     while (offset + 64 <= data.length) {
-      sha1Process(this.state, data.subarray(offset, offset + 64))
+      sha1Process(this.state, data, offset, this.w)
       offset += 64
     }
     if (offset < data.length) {
@@ -294,7 +304,7 @@ class SHA1Hasher implements IHasher {
     writeBitLengthBE(padded, fullLen - 8, this.totalLen)
     const state = new Int32Array(this.state)
     for (let offset = 0; offset < fullLen; offset += 64) {
-      sha1Process(state, padded.subarray(offset, offset + 64))
+      sha1Process(state, padded, offset, this.w)
     }
     const out = new Uint8Array(20)
     writeUint32BE(out, 0, state[0])
@@ -322,9 +332,13 @@ const SHA256_K = [
   0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ]
 
-function sha256Process(state: Int32Array, block: Uint8Array): void {
-  const w = new Array<number>(64)
-  for (let i = 0; i < 16; i++) w[i] = readUint32BE(block, i * 4)
+function sha256Process(
+  state: Int32Array,
+  data: Uint8Array,
+  offset: number,
+  w: Int32Array,
+): void {
+  for (let i = 0; i < 16; i++) w[i] = readUint32BE(data, offset + i * 4) | 0
   for (let i = 16; i < 64; i++) {
     const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3)
     const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10)
@@ -367,6 +381,7 @@ function sha256Process(state: Int32Array, block: Uint8Array): void {
 class SHA256Hasher implements IHasher {
   private readonly state = new Int32Array(8)
   private readonly buffer = new Uint8Array(64)
+  private readonly w = new Int32Array(64)
   private bufferLen = 0
   private totalLen = 0
 
@@ -398,12 +413,12 @@ class SHA256Hasher implements IHasher {
       this.bufferLen += take
       offset = take
       if (this.bufferLen === 64) {
-        sha256Process(this.state, this.buffer)
+        sha256Process(this.state, this.buffer, 0, this.w)
         this.bufferLen = 0
       }
     }
     while (offset + 64 <= data.length) {
-      sha256Process(this.state, data.subarray(offset, offset + 64))
+      sha256Process(this.state, data, offset, this.w)
       offset += 64
     }
     if (offset < data.length) {
@@ -424,7 +439,7 @@ class SHA256Hasher implements IHasher {
     writeBitLengthBE(padded, fullLen - 8, this.totalLen)
     const state = new Int32Array(this.state)
     for (let offset = 0; offset < fullLen; offset += 64) {
-      sha256Process(state, padded.subarray(offset, offset + 64))
+      sha256Process(state, padded, offset, this.w)
     }
     const out = new Uint8Array(32)
     for (let i = 0; i < 8; i++) writeUint32BE(out, i * 4, state[i])

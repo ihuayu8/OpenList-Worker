@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { createHash } from "node:crypto"
 import { test } from "node:test"
 import { Hono } from "hono"
 import { sign } from "hono/jwt"
@@ -12,7 +13,7 @@ import type {
   R2ObjectLike,
   R2UploadedPartLike,
 } from "../drivers/r2/types"
-import { md5 } from "../internal/seed/hashers"
+import { md5, sha1, sha256 } from "../internal/seed/hashers"
 import { passwordStampOf } from "../pkg/password"
 import { adminRouter } from "./admin"
 import { publicRouter } from "./public"
@@ -770,4 +771,492 @@ test("S3 disabled flag and JWT RBAC invariants are strictly enforced", async () 
   const disabledRes = await signedReq(app, env, "GET", "/s3/")
   assert.equal(disabledRes.status, 403)
   assert.match(await disabledRes.text(), /disabled/i)
+})
+
+test("GoogleDrive S3 gateway: real MD5 ETag on HEAD/List, PATCH overwrite, and streaming 256KiB-aligned multipart across isolates", async () => {
+  const { env, kv } = createEnv()
+  const admin = {
+    id: 1,
+    username: "admin",
+    password: "x",
+    salt: "",
+    role: 2,
+    permission: 0,
+    base_path: "/",
+    disabled: false,
+    pwd_update_at: new Date().toISOString(),
+  }
+  await saveDb(
+    {
+      settings: [
+        { key: "token", value: ADMIN_TOKEN, type: "string", group: 14, flag: 0 },
+        { key: "s3_enable", value: "true", type: "bool", group: 9, flag: 1 },
+        { key: "s3_access_key_id", value: AK, type: "string", group: 9, flag: 1 },
+        { key: "s3_secret_access_key", value: SK, type: "string", group: 9, flag: 1 },
+        { key: "s3_region", value: "us-east-1", type: "string", group: 9, flag: 1 },
+        { key: "s3_redirect", value: "false", type: "bool", group: 9, flag: 1 },
+        {
+          key: "s3_buckets",
+          value: JSON.stringify([{ name: "gd", path: "/gd" }]),
+          type: "text",
+          group: 9,
+          flag: 1,
+        },
+      ],
+      users: [admin],
+      storages: [
+        {
+          id: 99,
+          mount_path: "/gd",
+          driver: "GoogleDrive",
+          disabled: false,
+          addition: JSON.stringify({
+            root_folder_id: "root",
+            refresh_token: "fake-refresh-token",
+            use_online_api: false,
+            client_id: "fake-client-id",
+            client_secret: "fake-client-secret",
+          }),
+        },
+      ],
+      shares: [],
+      metas: [],
+    },
+    env,
+    { force: true },
+  )
+
+  // Stateful mock Google Drive v3 API
+  interface MockGFile {
+    id: string
+    name: string
+    parentId: string
+    mimeType: string
+    data: Uint8Array
+    md5Checksum?: string
+    modifiedTime: string
+  }
+  const files = new Map<string, MockGFile>()
+  let seq = 1
+  const resumableSessions = new Map<
+    string,
+    {
+      existingId?: string
+      parentId: string
+      name: string
+      chunks: Uint8Array[]
+      receivedBytes: number
+      initHadContentLength: boolean
+    }
+  >()
+  const gdriveRanges: string[] = []
+  let patchMultipartCount = 0
+  let streamingPutCalls = 0
+
+  const extractMultipartPayload = (raw: Uint8Array, contentType: string): {
+    meta: any
+    payload: Uint8Array
+  } => {
+    const bm = /boundary=([^\s;]+)/i.exec(contentType)
+    assert.ok(bm, "multipart boundary required")
+    const delim = `--${bm[1]}`
+    const text = new TextDecoder("latin1").decode(raw)
+    const parts = text.split(delim)
+    // parts[1] = metadata JSON part, parts[2] = binary payload part
+    const metaStart = parts[1].indexOf("\r\n\r\n") + 4
+    const meta = JSON.parse(parts[1].slice(metaStart).trim())
+    const binHeaderEnd = text.indexOf("\r\n\r\n", text.indexOf(delim, 1) + delim.length) + 4
+    const closingIdx = text.lastIndexOf(`\r\n${delim}--`)
+    return { meta, payload: raw.slice(binHeaderEnd, closingIdx) }
+  }
+
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (async (input: any, init?: RequestInit) => {
+    const urlStr = typeof input === "string" ? input : input.url
+    const url = new URL(urlStr)
+    const method = (init?.method || "GET").toUpperCase()
+    const headers = new Headers(init?.headers || {})
+
+    if (url.hostname === "oauth2.googleapis.com") {
+      return new Response(
+        JSON.stringify({ access_token: "fake-access-token", expires_in: 3600 }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )
+    }
+
+    // Resumable session PUT / DELETE
+    if (url.hostname === "www.googleapis.com" && url.pathname.startsWith("/mock-resumable/")) {
+      const sid = url.pathname.slice("/mock-resumable/".length)
+      const sess = resumableSessions.get(sid)
+      if (!sess) return new Response("session not found", { status: 404 })
+      if (method === "DELETE") {
+        resumableSessions.delete(sid)
+        return new Response(null, { status: 499 })
+      }
+      streamingPutCalls++
+      const range = headers.get("content-range") || ""
+      gdriveRanges.push(range)
+      const bodyBytes =
+        init?.body instanceof Uint8Array
+          ? new Uint8Array(init.body)
+          : init?.body instanceof ArrayBuffer
+            ? new Uint8Array(init.body)
+            : typeof init?.body === "string"
+              ? new TextEncoder().encode(init.body)
+              : new Uint8Array(0)
+
+      const m = /^bytes (\d+)-(\d+)\/(\*|\d+)$/.exec(range)
+      assert.ok(m, `unexpected Content-Range: ${range}`)
+      const start = Number(m[1])
+      const end = Number(m[2])
+      const totalSpec = m[3]
+      assert.equal(start, sess.receivedBytes, "Google Drive resumable chunks must be strictly contiguous")
+      assert.equal(end - start + 1, bodyBytes.length)
+
+      if (totalSpec === "*") {
+        assert.equal(
+          bodyBytes.length % (256 * 1024),
+          0,
+          "Intermediate unknown-size Google Drive chunk MUST be a multiple of 256 KiB",
+        )
+        sess.chunks.push(bodyBytes)
+        sess.receivedBytes += bodyBytes.length
+        return new Response(null, { status: 308, headers: { Range: `bytes=0-${end}` } })
+      }
+
+      const totalSize = Number(totalSpec)
+      sess.chunks.push(bodyBytes)
+      sess.receivedBytes += bodyBytes.length
+      assert.equal(sess.receivedBytes, totalSize)
+      const combined = new Uint8Array(totalSize)
+      let off = 0
+      for (const ch of sess.chunks) {
+        combined.set(ch, off)
+        off += ch.length
+      }
+      const realMd5 = createHash("md5").update(combined).digest("hex")
+      const id = sess.existingId || `gdf-${seq++}`
+      files.set(id, {
+        id,
+        name: sess.name,
+        parentId: sess.parentId,
+        mimeType: "application/octet-stream",
+        data: combined,
+        md5Checksum: realMd5,
+        modifiedTime: new Date().toISOString(),
+      })
+      resumableSessions.delete(sid)
+      return new Response(JSON.stringify({ id, name: sess.name, md5Checksum: realMd5 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    }
+
+    // Upload API (multipart or resumable init)
+    if (url.hostname === "www.googleapis.com" && url.pathname.startsWith("/upload/drive/v3/files")) {
+      const uploadType = url.searchParams.get("uploadType")
+      const idMatch = /^\/upload\/drive\/v3\/files\/([^/]+)$/.exec(url.pathname)
+      const existingId = idMatch?.[1]
+
+      if (uploadType === "resumable") {
+        const meta = JSON.parse(String(init?.body || "{}"))
+        const sid = `sess-${seq++}`
+        const parentId = existingId ? files.get(existingId)!.parentId : meta.parents?.[0] || "root"
+        resumableSessions.set(sid, {
+          existingId,
+          parentId,
+          name: meta.name,
+          chunks: [],
+          receivedBytes: 0,
+          initHadContentLength: headers.has("x-upload-content-length"),
+        })
+        return new Response(null, {
+          status: 200,
+          headers: { Location: `https://www.googleapis.com/mock-resumable/${sid}` },
+        })
+      }
+
+      if (uploadType === "multipart") {
+        if (method === "PATCH") patchMultipartCount++
+        const raw =
+          init?.body instanceof Uint8Array
+            ? init.body
+            : new Uint8Array(init?.body as ArrayBuffer)
+        const { meta, payload } = extractMultipartPayload(raw, headers.get("content-type") || "")
+        const id = existingId || `gdf-${seq++}`
+        const parentId = existingId ? files.get(existingId)!.parentId : meta.parents?.[0] || "root"
+        const realMd5 = createHash("md5").update(payload).digest("hex")
+        files.set(id, {
+          id,
+          name: meta.name,
+          parentId,
+          mimeType: "application/octet-stream",
+          data: payload,
+          md5Checksum: realMd5,
+          modifiedTime: new Date().toISOString(),
+        })
+        return new Response(JSON.stringify({ id, name: meta.name, md5Checksum: realMd5 }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      }
+    }
+
+    // Drive v3 metadata API: list / get / mkdir
+    if (url.hostname === "www.googleapis.com" && url.pathname === "/drive/v3/files") {
+      if (method === "POST") {
+        const meta = JSON.parse(String(init?.body || "{}"))
+        const id = `gdf-${seq++}`
+        files.set(id, {
+          id,
+          name: meta.name,
+          parentId: meta.parents?.[0] || "root",
+          mimeType: meta.mimeType,
+          data: new Uint8Array(0),
+          modifiedTime: new Date().toISOString(),
+        })
+        return new Response(JSON.stringify({ id, name: meta.name }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        })
+      }
+      const q = url.searchParams.get("q") || ""
+      const parentMatch = /'([^']+)' in parents/.exec(q)
+      const nameMatch = /name = '((?:\\'|[^'])*)'/.exec(q)
+      const excludeFolders = q.includes("mimeType != 'application/vnd.google-apps.folder'")
+      const wantParent = parentMatch?.[1] || "root"
+      const wantName = nameMatch ? nameMatch[1].replace(/\\'/g, "'").replace(/\\\\/g, "\\") : null
+      const matched = Array.from(files.values())
+        .filter((f) => f.parentId === wantParent)
+        .filter((f) => (!wantName ? true : f.name === wantName))
+        .filter((f) => (!excludeFolders ? true : f.mimeType !== "application/vnd.google-apps.folder"))
+        .map((f) => ({
+          id: f.id,
+          name: f.name,
+          mimeType: f.mimeType,
+          size: String(f.data.length),
+          modifiedTime: f.modifiedTime,
+          md5Checksum: f.md5Checksum,
+        }))
+      return new Response(JSON.stringify({ files: matched }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    }
+
+    const getMatch = /^\/drive\/v3\/files\/([^/]+)$/.exec(url.pathname)
+    if (url.hostname === "www.googleapis.com" && getMatch && method === "GET") {
+      const f = files.get(getMatch[1])
+      if (!f) return new Response("not found", { status: 404 })
+      if (url.searchParams.get("alt") === "media") {
+        return new Response(f.data as unknown as BodyInit, { status: 200 })
+      }
+      return new Response(
+        JSON.stringify({
+          id: f.id,
+          name: f.name,
+          mimeType: f.mimeType,
+          size: String(f.data.length),
+          modifiedTime: f.modifiedTime,
+          md5Checksum: f.md5Checksum,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      )
+    }
+
+    return new Response(`Unhandled mock fetch: ${method} ${urlStr}`, { status: 404 })
+  }) as any
+
+  try {
+    const app = makeApp()
+
+    // 1. Single PUT → HEAD & ListObjectsV2 must return exact content MD5 (from Google Drive md5Checksum)
+    const v1 = new TextEncoder().encode("single-put-google-drive-payload-v1")
+    const v1Md5 = createHash("md5").update(v1).digest("hex")
+    const put1 = await signedReq(app, env, "PUT", "/s3/gd/test.bin", v1)
+    assert.equal(put1.status, 200)
+    assert.equal(put1.headers.get("etag"), `"${v1Md5}"`)
+
+    const head1 = await signedReq(app, env, "HEAD", "/s3/gd/test.bin")
+    assert.equal(head1.status, 200)
+    assert.equal(head1.headers.get("etag"), `"${v1Md5}"`, "HEAD ETag must equal real file MD5")
+
+    const list1 = await signedReq(app, env, "GET", "/s3/gd?list-type=2")
+    assert.equal(list1.status, 200)
+    assert.match(await list1.text(), new RegExp(`<ETag>"${v1Md5}"</ETag>`))
+
+    // 2. Overwrite same filename → PATCH in-place (no duplicate), HEAD reflects new MD5
+    const v2 = new TextEncoder().encode("overwritten-google-drive-payload-v2-longer")
+    const v2Md5 = createHash("md5").update(v2).digest("hex")
+    const put2 = await signedReq(app, env, "PUT", "/s3/gd/test.bin", v2)
+    assert.equal(put2.status, 200)
+    assert.equal(patchMultipartCount, 1, "Overwrite should use Google Drive PATCH instead of creating duplicate")
+    assert.equal(files.size, 1, "Must not create duplicate same-name files in Google Drive")
+
+    const head2 = await signedReq(app, env, "HEAD", "/s3/gd/test.bin")
+    assert.equal(head2.status, 200)
+    assert.equal(head2.headers.get("etag"), `"${v2Md5}"`)
+
+    // 3. Streaming S3 Multipart Upload with unaligned parts (> 256 KiB):
+    //    Part 1: 300 KiB, Part 2: 300 KiB, Part 3: 12,345 B (Total: 626,745 B)
+    const makePattern = (len: number, seed: number) => {
+      const out = new Uint8Array(len)
+      for (let i = 0; i < len; i++) out[i] = (i * 31 + seed) & 0xff
+      return out
+    }
+    const p1 = makePattern(300 * 1024, 1)
+    const p2 = makePattern(300 * 1024, 2)
+    const p3 = makePattern(12345, 3)
+    const fullExpected = new Uint8Array(p1.length + p2.length + p3.length)
+    fullExpected.set(p1, 0)
+    fullExpected.set(p2, p1.length)
+    fullExpected.set(p3, p1.length + p2.length)
+    const fullExpectedMd5 = createHash("md5").update(fullExpected).digest("hex")
+
+    const initRes = await signedReq(app, env, "POST", "/s3/gd/streamed.bin?uploads")
+    assert.equal(initRes.status, 200)
+    const uploadId = /<UploadId>([^<]+)<\/UploadId>/.exec(await initRes.text())?.[1]
+    assert.ok(uploadId)
+
+    // Verify resumable session was opened WITHOUT X-Upload-Content-Length
+    const createdSess = Array.from(resumableSessions.values())[0]
+    assert.ok(createdSess, "Google Drive streaming resumable session should be opened natively")
+    assert.equal(createdSess.initHadContentLength, false)
+
+    // Out-of-order Part 2 before Part 1 → 503 SlowDown with Retry-After
+    __clearSessionMemoryForTest()
+    const earlyP2 = await signedReq(
+      app,
+      env,
+      "PUT",
+      `/s3/gd/streamed.bin?partNumber=2&uploadId=${encodeURIComponent(uploadId)}`,
+      p2,
+    )
+    assert.equal(earlyP2.status, 503)
+    assert.equal(earlyP2.headers.get("retry-after"), "1")
+    assert.match(await earlyP2.text(), /SlowDown/)
+
+    // Upload Part 1 (flushes 256 KiB, holds 44 KiB tail in KV)
+    __clearSessionMemoryForTest()
+    const up1 = await signedReq(
+      app,
+      env,
+      "PUT",
+      `/s3/gd/streamed.bin?partNumber=1&uploadId=${encodeURIComponent(uploadId)}`,
+      p1,
+    )
+    assert.equal(up1.status, 200)
+    const etag1 = up1.headers.get("etag")!
+
+    // KV must NOT contain buffered full-part dataBase64
+    const storedPart1Raw = kv.store.get(`openlist_s3mp_part:${uploadId}:1`) || ""
+    assert.ok(storedPart1Raw.length > 0 && storedPart1Raw.length < 100 * 1024)
+    assert.equal(storedPart1Raw.includes("dataBase64"), false)
+
+    // Idempotent retry of Part 1 does NOT re-send to Google Drive
+    const callsBeforeRetry = streamingPutCalls
+    __clearSessionMemoryForTest()
+    const up1Retry = await signedReq(
+      app,
+      env,
+      "PUT",
+      `/s3/gd/streamed.bin?partNumber=1&uploadId=${encodeURIComponent(uploadId)}`,
+      p1,
+    )
+    assert.equal(up1Retry.status, 200)
+    assert.equal(up1Retry.headers.get("etag"), etag1)
+    assert.equal(streamingPutCalls, callsBeforeRetry, "Idempotent Part 1 retry must not hit Google Drive again")
+
+    // Upload Part 2 (44 KiB + 300 KiB = 344 KiB → flushes 256 KiB, holds 88 KiB)
+    __clearSessionMemoryForTest()
+    const up2 = await signedReq(
+      app,
+      env,
+      "PUT",
+      `/s3/gd/streamed.bin?partNumber=2&uploadId=${encodeURIComponent(uploadId)}`,
+      p2,
+    )
+    assert.equal(up2.status, 200)
+    const etag2 = up2.headers.get("etag")!
+
+    // Upload Part 3 (88 KiB + 12,345 B = 102,457 B < 256 KiB → held as tail)
+    __clearSessionMemoryForTest()
+    const up3 = await signedReq(
+      app,
+      env,
+      "PUT",
+      `/s3/gd/streamed.bin?partNumber=3&uploadId=${encodeURIComponent(uploadId)}`,
+      p3,
+    )
+    assert.equal(up3.status, 200)
+    const etag3 = up3.headers.get("etag")!
+
+    // CompleteMultipartUpload (flushes only final 102,457 B tail with exact total size)
+    __clearSessionMemoryForTest()
+    const compXml = `<CompleteMultipartUpload>
+      <Part><PartNumber>1</PartNumber><ETag>${etag1}</ETag></Part>
+      <Part><PartNumber>2</PartNumber><ETag>${etag2}</ETag></Part>
+      <Part><PartNumber>3</PartNumber><ETag>${etag3}</ETag></Part>
+    </CompleteMultipartUpload>`
+    const compRes = await signedReq(
+      app,
+      env,
+      "POST",
+      `/s3/gd/streamed.bin?uploadId=${encodeURIComponent(uploadId)}`,
+      compXml,
+    )
+    assert.equal(compRes.status, 200)
+    assert.match(await compRes.text(), /<ETag>"[0-9a-f]{32}-3"<\/ETag>/)
+
+    // Verify exact Google Drive Content-Range sequence
+    assert.deepEqual(gdriveRanges, [
+      "bytes 0-262143/*",
+      "bytes 262144-524287/*",
+      `bytes 524288-${fullExpected.length - 1}/${fullExpected.length}`,
+    ])
+
+    // Verify HEAD returns real whole-file MD5 from Google Drive and content matches byte-for-byte
+    const headStreamed = await signedReq(app, env, "HEAD", "/s3/gd/streamed.bin")
+    assert.equal(headStreamed.status, 200)
+    assert.equal(headStreamed.headers.get("content-length"), String(fullExpected.length))
+    assert.equal(headStreamed.headers.get("etag"), `"${fullExpectedMd5}"`)
+
+    const storedGFile = Array.from(files.values()).find((f) => f.name === "streamed.bin")
+    assert.ok(storedGFile)
+    assert.deepEqual(storedGFile.data, fullExpected)
+
+    // Verify multipart session & part keys were cleaned up from KV
+    const leftoverKeys = Array.from(kv.store.keys()).filter((k) =>
+      k.startsWith("openlist_s3mp_"),
+    )
+    assert.deepEqual(leftoverKeys, [])
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test("S3 synthetic ETag for drivers without MD5 ends with -0, and zero-alloc hashers match node:crypto", async () => {
+  // 1. Verify optimized pure-JS MD5 / SHA1 / SHA256 against node:crypto on multi-block payload
+  const sample = new Uint8Array(300 * 1024 + 17)
+  for (let i = 0; i < sample.length; i++) sample[i] = (i * 131 + 7) & 0xff
+  assert.equal(await md5(sample), createHash("md5").update(sample).digest("hex"))
+  assert.equal(await sha1(sample), createHash("sha1").update(sample).digest("hex"))
+  assert.equal(await sha256(sample), createHash("sha256").update(sample).digest("hex"))
+
+  // 2. When a driver returns no md5/etag, HEAD ETag must NOT look like a raw 32-hex MD5
+  const { env, r2 } = createEnv()
+  await seedS3Env(env, { s3Buckets: [{ name: "mybucket", path: "/drive" }] })
+  await r2.put("nohash.bin", "hello")
+  // Force non-md5 etag in mock R2 to simulate a cloud drive that lacks MD5
+  const entry = r2.objects.get("nohash.bin")!
+  entry.etag = "not-an-md5-token"
+
+  const app = makeApp()
+  const headRes = await signedReq(app, env, "HEAD", "/s3/mybucket/nohash.bin")
+  assert.equal(headRes.status, 200)
+  assert.match(
+    headRes.headers.get("etag") || "",
+    /^"[0-9a-f]{32}-0"$/,
+    "Synthetic fallback ETag must carry -0 suffix so rclone does not misinterpret it as content MD5",
+  )
 })

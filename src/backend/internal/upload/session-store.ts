@@ -18,6 +18,8 @@ interface CacheEntry {
 
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000 // 24 小时
 const MAX_L1_ENTRIES = 2000
+/** 超过此大小的序列化记录（如分片尾块或回退分片体）不常驻全局 L1，防止 Worker 128 MB 堆 OOM */
+const MAX_L1_VALUE_CHARS = 64 * 1024
 
 const memoryStore = new Map<string, CacheEntry>()
 
@@ -55,10 +57,14 @@ export async function putSessionJson<T>(
     v: value,
     exp: now + ttlMs,
   })
-  pruneMemory(now)
-  memoryStore.set(key, { raw: envelope, expiresAt: now + ttlMs })
-
   const driver = await resolvePersistentDriver(env)
+  if (!driver || envelope.length <= MAX_L1_VALUE_CHARS) {
+    pruneMemory(now)
+    memoryStore.set(key, { raw: envelope, expiresAt: now + ttlMs })
+  } else {
+    memoryStore.delete(key)
+  }
+
   if (!driver) return
   try {
     await driver.put(key, envelope, env)
@@ -96,10 +102,15 @@ export async function getSessionJson<T>(
       await driver.delete(key, env).catch(() => {})
       return null
     }
-    memoryStore.set(key, {
-      raw,
-      expiresAt: parsed.exp || now + DEFAULT_TTL_MS,
-    })
+    if (raw.length <= MAX_L1_VALUE_CHARS) {
+      pruneMemory(now)
+      memoryStore.set(key, {
+        raw,
+        expiresAt: parsed.exp || now + DEFAULT_TTL_MS,
+      })
+    } else {
+      memoryStore.delete(key)
+    }
     return parsed.v as T
   } catch (err) {
     console.warn(`[session-store] persist get failed for ${key}:`, err)

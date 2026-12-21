@@ -228,13 +228,35 @@ export class GoogleDriveClient {
 
   public async getFile(fileId: string): Promise<GoogleFile> {
     const params = new URLSearchParams({
-      fields: "id,name,mimeType,size,modifiedTime,md5Checksum",
+      fields:
+        "id,name,mimeType,size,modifiedTime,md5Checksum,sha1Checksum,sha256Checksum",
       includeItemsFromAllDrives: "true",
       supportsAllDrives: "true",
     })
     return this.request<GoogleFile>(
       `${GDRIVE_API}/files/${fileId}?${params.toString()}`,
     )
+  }
+
+  /**
+   * 按父目录与精确文件名查找已有非目录文件（用于覆盖上传时走 PATCH，避免 Google Drive 产生同名重复文件）。
+   */
+  public async findFileInParent(
+    parentId: string,
+    filename: string,
+  ): Promise<GoogleFile | null> {
+    const escaped = filename.replace(/\\/g, "\\\\").replace(/'/g, "\\'")
+    const params = new URLSearchParams({
+      q: `name = '${escaped}' and '${parentId}' in parents and trashed = false and mimeType != '${GOOGLE_DRIVE_FOLDER_MIME}'`,
+      fields: "files(id,name,mimeType)",
+      pageSize: "1",
+      includeItemsFromAllDrives: "true",
+      supportsAllDrives: "true",
+    })
+    const resp = await this.request<{ files?: GoogleFile[] }>(
+      `${GDRIVE_API}/files?${params.toString()}`,
+    )
+    return resp?.files?.[0] ?? null
   }
 
   public getDownloadUrl(fileId: string): string {
@@ -320,16 +342,24 @@ export class GoogleDriveClient {
     content: Uint8Array,
     mimeType = "application/octet-stream",
   ): Promise<void> {
-    const chunkSize = (this.addition.chunk_size || 5) * 1024 * 1024
+    const rawChunk = Math.floor((this.addition.chunk_size || 5) * 1024 * 1024)
+    const align = 256 * 1024
+    const chunkSize = Math.max(align, Math.floor(rawChunk / align) * align)
 
     if (content.length <= chunkSize) {
       // Simple upload (small files) — 纯 Uint8Array 拼接，兼容无 Buffer 的边缘运行时
+      // 若同名文件已存在则使用 PATCH 原位更新，避免 Google Drive 产生同名重复文件导致 HEAD 读到旧 MD5。
+      const existing = await this.findFileInParent(parentId, filename).catch(
+        () => null,
+      )
       const params = new URLSearchParams({
         uploadType: "multipart",
         supportsAllDrives: "true",
       })
       const boundary = `----GoogleDriveBoundary${Date.now()}`
-      const metadata = JSON.stringify({ name: filename, parents: [parentId] })
+      const metadata = existing?.id
+        ? JSON.stringify({ name: filename })
+        : JSON.stringify({ name: filename, parents: [parentId] })
       const encoder = new TextEncoder()
       const headBytes = encoder.encode(
         `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +
@@ -343,8 +373,11 @@ export class GoogleDriveClient {
       combined.set(content, headBytes.length)
       combined.set(tailBytes, headBytes.length + content.length)
 
-      await this.request(`${GDRIVE_UPLOAD_API}/files?${params.toString()}`, {
-        method: "POST",
+      const url = existing?.id
+        ? `${GDRIVE_UPLOAD_API}/files/${existing.id}?${params.toString()}`
+        : `${GDRIVE_UPLOAD_API}/files?${params.toString()}`
+      await this.request(url, {
+        method: existing?.id ? "PATCH" : "POST",
         headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
         body: combined,
       })
@@ -377,42 +410,54 @@ export class GoogleDriveClient {
   public async createResumableUpload(
     parentId: string,
     filename: string,
-    totalSize: number,
+    totalSize?: number,
     mimeType = "application/octet-stream",
   ): Promise<string> {
+    const existing = await this.findFileInParent(parentId, filename).catch(
+      () => null,
+    )
     const params = new URLSearchParams({
       uploadType: "resumable",
       supportsAllDrives: "true",
     })
+    const url = existing?.id
+      ? `${GDRIVE_UPLOAD_API}/files/${existing.id}?${params.toString()}`
+      : `${GDRIVE_UPLOAD_API}/files?${params.toString()}`
+    const method = existing?.id ? "PATCH" : "POST"
+    const metaBody = existing?.id
+      ? JSON.stringify({ name: filename })
+      : JSON.stringify({ name: filename, parents: [parentId] })
+
+    const buildHeaders = (): Record<string, string> => {
+      const h: Record<string, string> = {
+        Authorization: `Bearer ${this.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": mimeType,
+      }
+      if (
+        typeof totalSize === "number" &&
+        Number.isFinite(totalSize) &&
+        totalSize > 0
+      ) {
+        h["X-Upload-Content-Length"] = String(totalSize)
+      }
+      return h
+    }
+
     await this.ensureToken()
-    let initRes = await fetch(
-      `${GDRIVE_UPLOAD_API}/files?${params.toString()}`,
-      {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${this.accessToken}`,
-          "Content-Type": "application/json; charset=UTF-8",
-          "X-Upload-Content-Type": mimeType,
-          "X-Upload-Content-Length": String(totalSize),
-        },
-        body: JSON.stringify({ name: filename, parents: [parentId] }),
-      },
-    )
+    let initRes = await fetch(url, {
+      method,
+      headers: buildHeaders(),
+      body: metaBody,
+    })
     if (initRes.status === 401) {
+      await initRes.body?.cancel?.().catch(() => {})
       await this.refreshAccessToken()
-      initRes = await fetch(
-        `${GDRIVE_UPLOAD_API}/files?${params.toString()}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${this.accessToken}`,
-            "Content-Type": "application/json; charset=UTF-8",
-            "X-Upload-Content-Type": mimeType,
-            "X-Upload-Content-Length": String(totalSize),
-          },
-          body: JSON.stringify({ name: filename, parents: [parentId] }),
-        },
-      )
+      initRes = await fetch(url, {
+        method,
+        headers: buildHeaders(),
+        body: metaBody,
+      })
     }
     if (!initRes.ok) {
       const errText = await initRes.text().catch(() => "")
@@ -421,6 +466,7 @@ export class GoogleDriveClient {
       )
     }
     const uploadUrl = initRes.headers.get("location")
+    await initRes.body?.cancel?.().catch(() => {})
     if (!uploadUrl) throw new Error("[GoogleDrive] No upload URL returned")
     return uploadUrl
   }
@@ -429,22 +475,25 @@ export class GoogleDriveClient {
     uploadUrl: string,
     chunk: Uint8Array,
     offset: number,
-    totalSize: number,
+    totalSize: number | "*",
     mimeType = "application/octet-stream",
   ): Promise<{ completed: boolean }> {
     const end = offset + chunk.length - 1
+    const totalLabel = totalSize === "*" ? "*" : String(totalSize)
     const putRes = await fetch(uploadUrl, {
       method: "PUT",
       headers: {
-        "Content-Range": `bytes ${offset}-${end}/${totalSize}`,
+        "Content-Range": `bytes ${offset}-${end}/${totalLabel}`,
         "Content-Type": mimeType,
       },
-      body: new Uint8Array(chunk),
+      body: chunk as unknown as BodyInit,
     })
     if (putRes.status === 308) {
+      await putRes.body?.cancel?.().catch(() => {})
       return { completed: false }
     }
     if (putRes.ok) {
+      await putRes.body?.cancel?.().catch(() => {})
       return { completed: true }
     }
     const errText = await putRes.text().catch(() => "")
@@ -453,8 +502,42 @@ export class GoogleDriveClient {
     )
   }
 
+  /**
+   * 结束未知总大小（streaming）Resumable Upload：
+   * 发送最终保留的 `1B ~ 256KiB` 尾块（或 0 字节文件 `bytes *\/0`）并显式声明最终 totalSize。
+   */
+  public async finishResumableUpload(
+    uploadUrl: string,
+    tail: Uint8Array,
+    uploadedBytes: number,
+    mimeType = "application/octet-stream",
+  ): Promise<void> {
+    const totalSize = uploadedBytes + tail.length
+    const headers: Record<string, string> = {
+      "Content-Type": mimeType,
+      "Content-Range":
+        tail.length > 0
+          ? `bytes ${uploadedBytes}-${totalSize - 1}/${totalSize}`
+          : `bytes */${totalSize}`,
+    }
+    const putRes = await fetch(uploadUrl, {
+      method: "PUT",
+      headers,
+      body: tail.length > 0 ? (tail as unknown as BodyInit) : undefined,
+    })
+    if (putRes.ok) {
+      await putRes.body?.cancel?.().catch(() => {})
+      return
+    }
+    const errText = await putRes.text().catch(() => "")
+    throw new Error(
+      `[GoogleDrive] Resumable finalize failed [${putRes.status}]: ${errText}`,
+    )
+  }
+
   public async abortResumableUpload(uploadUrl: string): Promise<void> {
-    await fetch(uploadUrl, { method: "DELETE" }).catch(() => {})
+    const res = await fetch(uploadUrl, { method: "DELETE" }).catch(() => null)
+    await res?.body?.cancel?.().catch(() => {})
   }
 
   // ===================================================
