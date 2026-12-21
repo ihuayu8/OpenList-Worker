@@ -1,4 +1,5 @@
 {
+  "exclude": ["frontend", "node_modules", "dist", "dist-server"],
   "compilerOptions": {
     "strict": true,
     "target": "ESNext",

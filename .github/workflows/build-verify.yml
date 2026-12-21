@@ -18,6 +18,7 @@ on:
       - main
     paths:
       - "src/**"
+      - "frontend/**"
       - "api/**"
       - "functions/**"
       - "scripts/**"
@@ -30,6 +31,7 @@ on:
   pull_request:
     paths:
       - "src/**"
+      - "frontend/**"
       - "api/**"
       - "functions/**"
       - "scripts/**"
@@ -68,7 +70,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Fetch official frontend dist
+      - name: Build OpenList frontend
         run: node scripts/fetch-frontend.mjs
 
       - name: Build edge/serverless artifacts

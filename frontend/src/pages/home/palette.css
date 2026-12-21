@@ -1,0 +1,23 @@
+.ol-space,
+.ol-auth {
+  --ol-paper: #fff;
+  --ol-rail: #f7f9fd;
+  --ol-soft: #f0f4fa;
+  --ol-ink: #182539;
+  --ol-secondary: #53647b;
+  --ol-muted: #718299;
+  --ol-faint: #bfccdb;
+  --ol-line: #e9eef5;
+  --ol-border: #dfe6ef;
+}
+.hope-ui-dark :is(.ol-space, .ol-auth) {
+  --ol-paper: #111722;
+  --ol-rail: #161f2e;
+  --ol-soft: #202c41;
+  --ol-ink: #e3ebf8;
+  --ol-secondary: #b1c1d8;
+  --ol-muted: #98a9c1;
+  --ol-faint: #667893;
+  --ol-line: #263448;
+  --ol-border: #35455d;
+}

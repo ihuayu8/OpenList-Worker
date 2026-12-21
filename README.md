@@ -30,6 +30,12 @@
 
 ---
 
+## 新版文件界面
+
+此分支默认构建定制的文件浏览、登录、分享和初始化页面。构建命令仍为 `pnpm run build`。组件、构建条件、CDN 配置和经典界面切换见 [前端说明](frontend/README.md)。
+
+下方上游的一键部署链接指向官方仓库。部署本版时，请把构建平台连接到包含这些改动的仓库和分支。
+
 ## 一键部署
 
 点击下方按钮，即可将本项目一键部署到对应平台：
@@ -54,7 +60,7 @@
 
 OpenList 是一个运行于边缘计算平台的多存储聚合文件列表与管理系统，可将分散在不同网盘、对象存储与协议服务中的文件统一到一个界面，进行浏览、预览、下载与管理。
 
-OpenList-Worker 是官方 [OpenListTeam/OpenList](https://github.com/OpenListTeam/OpenList) 项目的 TypeScript + Serverless 移植版，后端由 Go 重写为运行于 Workers 的 TypeScript 服务，前端保持一致的界面与交互体验。
+OpenList-Worker 是官方 [OpenListTeam/OpenList](https://github.com/OpenListTeam/OpenList) 项目的 TypeScript + Serverless 移植版，后端由 Go 重写为运行于 Workers 的 TypeScript 服务，本分支沿用官方前端的预览、权限和文件操作，并重新设计文件浏览界面。
 
 ### 存储聚合
 
@@ -91,7 +97,7 @@ OpenList-Worker 是官方 [OpenListTeam/OpenList](https://github.com/OpenListTea
 
 ### 前置要求
 
-- Node.js 18+（推荐使用 pnpm）
+- Node.js 22.6+（构建新版前端建议使用 Node.js 24、pnpm 9.15.4）
 - Cloudflare 账号（用于部署到 Workers）
 
 ### 本地开发
@@ -102,7 +108,7 @@ pnpm install
 
 # 2. 按需配置 wrangler.jsonc 中的绑定与变量（JWT_SECRET 见 .dev.vars.example）
 
-# 3. 启动开发服务器（自动拉取官方前端并运行 Worker）
+# 3. 启动开发服务器（自动构建新版界面并运行 Worker）
 pnpm run dev:unified
 
 # 或仅运行 Worker（不拉取前端）

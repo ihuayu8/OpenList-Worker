@@ -1,19 +1,20 @@
 /**
- * 从官方前端 OpenList-Frontend 获取构建产物 (dist/)。
+ * 默认将 frontend/src 中的界面组件合并到固定版本的 OpenList-Frontend。
+ * FRONTEND_THEME=classic 可切回原始获取逻辑。显式指定来源时尊重原配置。
  *
- * OpenListNext(TSWorker) 后端不再维护内嵌前端源码，前端统一由官方仓库
- * OpenList-Frontend 提供（通过 backend 字段在运行时探测 GO/TS 模式）。
+ * 主体功能来自官方仓库 OpenList-Frontend，运行时通过 backend 字段探测 GO/TS 模式。
  *
  * 产物来源优先级（高 -> 低）：
  *   1. FRONTEND_DIST 环境变量：已构建好的 dist 目录路径（最快，CI 缓存场景）
  *   2. FRONTEND_REPO 环境变量：本地官方前端仓库路径（自动 install + build）
- *   3. 同级目录 ../OpenList-Frontend（monorepo 布局，自动探测，自动 install + build）
- *   4. 默认：下载 npm 上【已发布】且兼容 Worker 初始化协议的 dist（版本取
+ *   3. 默认构建本仓库的现代界面。经典模式下继续以下步骤。
+ *   4. 同级目录 ../OpenList-Frontend（monorepo 布局，自动探测，自动 install + build）
+ *   5. 经典模式：下载 npm 上【已发布】且兼容 Worker 初始化协议的 dist（版本取
  *      registry 的 latest，可用 FRONTEND_VERSION 固定）
- *   5. 发布版尚未包含 Worker 初始化协议，或 FRONTEND_BUILD_FROM_SOURCE=1：
+ *   6. 发布版尚未包含 Worker 初始化协议，或 FRONTEND_BUILD_FROM_SOURCE=1：
  *      从 Git 克隆前端 main 分支并现构建
  *
- * 为什么默认取「已发布 dist」而不是「克隆 main 现构建」：
+ * 为什么经典模式默认取「已发布 dist」而不是「克隆 main 现构建」：
  *   前端产物是内容哈希文件名（/assets/index-XXXX.js），而 CDN（jsdelivr /
  *   unpkg / npmmirror）提供的正是 npm 包里那一份 dist。若本地从 main 现构建，
  *   哈希与 CDN 上的不一致，ASSET_URLS 的「路径 A」（下发本地 index.html +
@@ -35,7 +36,7 @@
  *   node scripts/fetch-frontend.mjs
  */
 
-import { execSync } from "node:child_process"
+import { execFileSync, execSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -430,8 +431,34 @@ async function fetchPublishedDist() {
   }
 }
 
+// Keep the component overlay and upstream sources on a known compatible revision.
+// Always use a temporary checkout: never edit a developer's sibling repository.
+const FRONTEND_COMMIT = "2ee108fda6fb1bbaafb0a85e23ee28ae016d2970"
+function buildModernFrontend() {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "openlist-ui-"))
+  try {
+    const git = (...args) =>
+      execFileSync("git", ["-c", "core.autocrlf=false", ...args], {
+        cwd: tmp,
+        stdio: "inherit",
+      })
+    git("init", "-q")
+    git("fetch", "--no-tags", "--depth=1", OFFICIAL_REPO_URL, FRONTEND_COMMIT)
+    git("checkout", "-q", "--detach", "FETCH_HEAD")
+    fs.cpSync(path.join(ROOT, "frontend", "src"), path.join(tmp, "src"), {
+      recursive: true,
+    })
+    buildLocalRepo(tmp)
+    if (!supportsWorkerSetup(DEST)) {
+      throw new Error("Frontend missing Worker setup routes")
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 3 })
+  }
+}
+
 async function main() {
-  console.log("[fetch-frontend] Fetching official frontend build artifacts...")
+  console.log("[fetch-frontend] Preparing OpenList frontend...")
 
   // 1. 本地已构建产物目录（显式指定）
   const localDist = process.env.FRONTEND_DIST
@@ -446,6 +473,21 @@ async function main() {
   const localRepo = process.env.FRONTEND_REPO
   if (localRepo) {
     buildLocalRepo(localRepo)
+    return
+  }
+
+  const explicitSource =
+    [
+      "FRONTEND_VERSION",
+      "FRONTEND_PKG",
+      "FRONTEND_REGISTRY",
+      "FRONTEND_GIT_URL",
+      "FRONTEND_GIT_REF",
+    ].some((key) => process.env[key]) ||
+    process.env.FRONTEND_BUILD_FROM_SOURCE === "1"
+  if (process.env.FRONTEND_THEME !== "classic" && !explicitSource) {
+    console.log(`  Building modern frontend on ${FRONTEND_COMMIT}`)
+    buildModernFrontend()
     return
   }
 

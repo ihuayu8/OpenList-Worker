@@ -1,0 +1,119 @@
+@import "../home/palette.css";
+.ol-auth {
+  position: relative;
+  isolation: isolate;
+  padding: 36px 16px;
+  background: #e8f4ff;
+  color: var(--ol-ink);
+}
+.ol-auth-bg {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+  z-index: -1;
+  background: linear-gradient(#e7f4ff, #bee3ff);
+}
+.ol-auth-bg .ol-lake {
+  position: absolute;
+  bottom: 0;
+  right: -3%;
+  width: max(165vw, 1700px);
+  max-width: none;
+  height: max(43vw, 440px);
+  mask-image: linear-gradient(transparent, #000 25%);
+  z-index: 0;
+}
+.ol-auth-bg .ol-sail {
+  transform: translate(792px, 196px) scale(0.7);
+}
+.ol-auth .hope-checkbox__control:not([data-checked]) {
+  background: transparent;
+  border: 1px solid var(--ol-faint);
+}
+.hope-ui-dark .ol-auth-bg {
+  background: linear-gradient(#0e1f38, #29547e);
+}
+.hope-ui-dark .ol-auth-bg .ol-lake {
+  filter: brightness(0.46) saturate(1.25);
+}
+.ol-auth .ol-auth-card {
+  width: min(100%, 408px);
+  padding: 36px 34px 28px;
+  background: var(--ol-paper);
+  border: 1px solid var(--ol-line);
+  border-radius: 24px;
+  box-shadow: 0 28px 90px -24px #1b427b4d;
+}
+.ol-auth.ol-init .ol-auth-card {
+  width: min(100%, 455px);
+}
+.ol-auth .ol-auth-card > div:first-child {
+  margin-bottom: 14px;
+  gap: 10px;
+}
+.ol-auth .ol-mark {
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+}
+.ol-auth .hope-heading {
+  font-size: 23px;
+  font-weight: 700;
+  color: var(--ol-ink);
+  letter-spacing: -0.5px;
+}
+.ol-auth input:not([type="checkbox"]) {
+  border: 1px solid var(--ol-border);
+  background: var(--ol-rail);
+  padding: 0 14px;
+  font-size: 14px;
+  min-height: 46px;
+  border-radius: 10px;
+  color: var(--ol-ink);
+}
+.ol-auth input:not([type="checkbox"]):focus {
+  border-color: #4088fc;
+  box-shadow: 0 0 0 3px #5196fd26;
+}
+.ol-auth .hope-button {
+  border-radius: 10px;
+  font-size: 14px;
+  min-height: 42px;
+}
+.ol-auth .hope-button.ol-clear {
+  flex: 1;
+  background: var(--ol-soft);
+  color: var(--ol-secondary);
+}
+.ol-auth .hope-button.ol-guest {
+  background: none;
+  border: 1px solid var(--ol-border);
+  color: var(--ol-secondary);
+}
+.ol-auth .hope-button.ol-submit {
+  flex: 3;
+  background: #2864f5;
+  color: white;
+}
+.ol-auth .hope-button:hover {
+  filter: brightness(0.94);
+}
+.ol-auth .ol-auth-card > div:last-child {
+  justify-content: center;
+  gap: 24px;
+  color: var(--ol-secondary);
+}
+.ol-auth .ol-auth-card > div:last-child svg {
+  width: 23px;
+  height: 23px;
+}
+@media (max-width: 540px) {
+  .ol-auth .ol-auth-card {
+    padding: 32px 22px 22px;
+  }
+  .ol-auth-bg .ol-lake {
+    right: -175px;
+    height: 310px;
+    width: 1170px;
+  }
+}
