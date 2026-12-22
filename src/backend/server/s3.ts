@@ -1,6 +1,14 @@
 import { Hono } from "hono"
 import { authUserFromReq } from "./auth"
-import { getDb, resolvePath } from "../internal/model/db"
+import { getUserFromContext } from "./middlewares"
+import {
+  personalBuckets,
+  readProfile,
+  writeProfile,
+  type S3BucketMapping,
+} from "../internal/model/s3_profile"
+
+import { getDb, saveDb, resolvePath } from "../internal/model/db"
 import {
   copyItems,
   flushPendingDriverState,
@@ -20,6 +28,7 @@ import {
   canWrite,
   getActualPath,
   isAdmin,
+  isGeneral,
   isWithinUserRoot,
 } from "../pkg/permission"
 import {
@@ -83,11 +92,6 @@ const MAX_LIST_KEYS = 1000
 const MAX_RECURSIVE_DIRS = 200
 const EMPTY_MD5 = "d41d8cd98f00b204e9800998ecf8427e"
 
-interface S3BucketMapping {
-  name: string
-  path: string
-}
-
 interface S3Config {
   enabled: boolean
   accessKeyId: string
@@ -98,6 +102,7 @@ interface S3Config {
 }
 
 interface S3AuthContext {
+  personalBuckets?: S3BucketMapping[]
   mode: "sigv4" | "jwt"
   user: any
   payloadHash: string
@@ -442,6 +447,84 @@ async function resolveS3Config(c: any): Promise<S3Config> {
   }
 }
 
+// Only the owner can manage a personal key. Global administration remains
+// on the existing admin settings API. Never return stored personal secrets.
+export const s3AccountRouter = new Hono()
+s3AccountRouter.on(["GET", "POST"], "/", async (c) => {
+  c.header("Cache-Control", "private, no-store")
+  const user = await getUserFromContext(c)
+  if (!user?.id || !isGeneral(user) || user.disabled) {
+    return c.json({ code: 403, message: "Permission denied", data: null }, 403)
+  }
+  const db = await getDb(c.env)
+  const cfg = await resolveS3Config(c)
+  let profile = readProfile(db, user.id)
+  let issued: string | undefined
+  if (c.req.method === "POST") {
+    const body = await c.req.json().catch(() => null)
+    if (body?.revoke === true) {
+      profile = undefined
+    } else {
+      const input = body?.buckets
+      if (
+        typeof body?.enabled !== "boolean" ||
+        !Array.isArray(input) ||
+        input.length > 100 ||
+        (body.enabled && !input.length) ||
+        !personalBuckets(user, input, cfg.buckets)
+      ) {
+        return c.json({
+          code: 400,
+          message: "Invalid or disallowed bucket mapping",
+          data: null,
+        })
+      }
+      // Randomness comes from the server. Clients cannot select another
+      // account's access key or change the global S3 configuration.
+      if (body.rotate === true || !profile) {
+        const randomHex = (bytes: number) =>
+          Array.from(crypto.getRandomValues(new Uint8Array(bytes)), (b) =>
+            b.toString(16).padStart(2, "0"),
+          ).join("")
+        issued = randomHex(20)
+        profile = {
+          accessKeyId: "OLU" + user.id + "-" + randomHex(8),
+          secretAccessKey: issued,
+          enabled: false,
+          buckets: [],
+        }
+      }
+      profile.enabled = body.enabled
+      profile.buckets = input.map(({ name, path }) => ({
+        name,
+        path: normalizePath(path),
+      }))
+    }
+    writeProfile(db, user.id, profile)
+    await saveDb(db, c.env)
+  }
+  const base = getActualPath(user, "/")
+  const allowed = cfg.buckets.flatMap(({ path }) => {
+    if (isWithinBase(path, base)) return ["/"]
+    if (isWithinBase(base, path))
+      return [base === "/" ? path : path.slice(base.length)]
+    return []
+  })
+  return c.json({
+    code: 200,
+    message: "success",
+    data: {
+      gatewayEnabled: cfg.enabled,
+      region: cfg.region,
+      allowed: cfg.buckets.length ? [...new Set(allowed)] : ["/"],
+      enabled: profile?.enabled ?? false,
+      accessKeyId: profile?.accessKeyId ?? "",
+      secretAccessKey: issued,
+      buckets: profile?.buckets ?? [],
+    },
+  })
+})
+
 /** 从 pathname 剥离 /s3 前缀，解析 { bucket, key, rawKey, endsWithSlash } */
 function parseS3Path(c: any): {
   bucket: string
@@ -567,35 +650,77 @@ function isWithinBase(base: string, target: string): boolean {
 async function authenticateS3(
   c: any,
   cfg: S3Config,
-): Promise<{ ok: true; auth: S3AuthContext } | { ok: false; response: Response }> {
+): Promise<
+  { ok: true; auth: S3AuthContext } | { ok: false; response: Response }
+> {
   if (!cfg.enabled) {
     return {
       ok: false,
-      response: s3Error("AccessDenied", "S3 server is disabled", 403, undefined, c),
+      response: s3Error(
+        "AccessDenied",
+        "S3 server is disabled",
+        403,
+        undefined,
+        c,
+      ),
     }
   }
 
   // 1. AWS SigV4（标准 S3 客户端）
   if (hasSigV4Auth(c.req.raw)) {
-    if (!cfg.accessKeyId || !cfg.secretAccessKey) {
+    const personal: { user?: any; buckets?: S3BucketMapping[] } = {}
+    const verified = await verifySigV4Request(c.req.raw, async (ak) => {
+      if (ak === cfg.accessKeyId) return cfg.secretAccessKey || null
+      const match = /^OLU(\d+)-[a-f0-9]{16}$/.exec(ak)
+      if (!match) return null
+      const db = await getDb(c.env)
+      const id = Number(match[1])
+      const user = db.users.find((u: any) => u.id === id)
+      if (!user || user.disabled || !isGeneral(user)) return null
+      const profile = readProfile(db, id)
+      if (!profile?.enabled || profile.accessKeyId !== ak) return null
+      const buckets = personalBuckets(user, profile.buckets, cfg.buckets)
+      // Empty means auto-discovery for admins, never for personal keys.
+      if (!buckets?.length) return null
+      personal.user = user
+      personal.buckets = buckets
+      return profile.secretAccessKey
+    })
+    if (!verified.ok) {
       return {
         ok: false,
         response: s3Error(
-          "InvalidAccessKeyId",
-          "S3 Access Key is not configured on this server.",
-          403,
+          verified.code,
+          verified.message,
+          verified.status,
           undefined,
           c,
         ),
       }
     }
-    const verified = await verifySigV4Request(c.req.raw, (ak) =>
-      ak === cfg.accessKeyId ? cfg.secretAccessKey : null,
-    )
-    if (!verified.ok) {
+    if (personal.user && personal.buckets) {
+      cfg.buckets = personal.buckets
+      return {
+        ok: true,
+        auth: {
+          mode: "sigv4",
+          user: personal.user,
+          personalBuckets: personal.buckets,
+          payloadHash: verified.payloadHash,
+          presigned: verified.presigned,
+        },
+      }
+    }
+    if (!cfg.accessKeyId || verified.accessKeyId !== cfg.accessKeyId) {
       return {
         ok: false,
-        response: s3Error(verified.code, verified.message, verified.status, undefined, c),
+        response: s3Error(
+          "AccessDenied",
+          "Invalid S3 identity",
+          403,
+          undefined,
+          c,
+        ),
       }
     }
     // SigV4 全局 AK/SK 映射到管理员身份（对齐 Go OpenList S3 服务端行为）
@@ -634,7 +759,13 @@ async function authenticateS3(
 
   return {
     ok: false,
-    response: s3Error("AccessDenied", "Authentication required", 403, undefined, c),
+    response: s3Error(
+      "AccessDenied",
+      "Authentication required",
+      403,
+      undefined,
+      c,
+    ),
   }
 }
 
@@ -1155,6 +1286,9 @@ async function handleListObjects(
   const url = new URL(c.req.url)
   const isV2 = url.searchParams.get("list-type") === "2"
   const prefix = url.searchParams.get("prefix") || ""
+  if (prefix && !isValidS3Key(prefix)) {
+    return s3Error("InvalidArgument", "Invalid object prefix", 400, prefix, c)
+  }
   const delimiter = url.searchParams.get("delimiter") || ""
   const encodingType = url.searchParams.get("encoding-type") || ""
   const fetchOwner = url.searchParams.get("fetch-owner") === "true"
@@ -2131,6 +2265,10 @@ function canAccessS3Multipart(
   if (!session) return false
   if (session.bucket !== bucket || session.key !== key) return false
   if (isAdmin(auth.user)) return true
+  if (auth.personalBuckets) {
+    const root = auth.personalBuckets.find(b => b.name === bucket)?.path
+    if (!root || session.virtualPath !== joinBucketObjectPath(root, key)) return false
+  }
   return session.ownerMode === auth.mode && session.ownerId === (auth.user.id ?? -1)
 }
 
@@ -2384,7 +2522,7 @@ async function handleListMultipartUploads(
   for (const k of keys) {
     const sess = await getSessionJson<S3MultipartSession>(k, c.env)
     if (!sess || sess.bucket !== bucket) continue
-    if (!isAdmin(auth.user) && sess.ownerId !== auth.user.id) continue
+    if (!canAccessS3Multipart(sess, auth, bucket, sess.key)) continue
     uploads.push(sess)
   }
   uploads.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))

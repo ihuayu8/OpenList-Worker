@@ -334,7 +334,11 @@
   font-weight: 650;
   font-size: 16px;
 }
+html:has(.ol-space) {
+  scrollbar-gutter: stable;
+}
 .ol-space .ol-content {
+  width: 100%;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -526,6 +530,25 @@
   padding: 0;
   background: transparent;
   min-width: 0;
+}
+.ol-folder > .obj-box {
+  flex: 1;
+  min-height: min(360px, 45vh);
+}
+.ol-pending > .obj-box {
+  /* Skip a flash of the spinner on cached or fast requests. */
+  animation: ol-wait 120ms step-end;
+}
+@keyframes ol-wait {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+.ol-pending > .ol-bar {
+  pointer-events: none;
 }
 .ol-content:not(.ol-folder) > .obj-box {
   padding: 15px;

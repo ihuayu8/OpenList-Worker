@@ -1,3 +1,4 @@
+import { isProfileKey } from "../internal/model/s3_profile"
 import { Hono } from "hono"
 import {
   getDb,
@@ -4706,7 +4707,7 @@ adminRouter.get("/setting/list", async (c) => {
   let settings = db.settings || []
 
   // Worker 没有 ffmpeg：转码设置一律不下发，避免前端展示永远失败的开关
-  settings = stripTranscodeSettings(settings)
+  settings = stripTranscodeSettings(settings).filter((s: any) => !isProfileKey(s.key))
 
   if (groupQuery !== undefined) {
     const groupNum = parseInt(groupQuery, 10)
@@ -4732,7 +4733,7 @@ adminRouter.post("/setting/save", async (c) => {
     // 仅接受已知字段与基本类型，防止类型混淆 / 原型污染 / 嵌套对象注入
     if (!item || typeof item !== "object" || Array.isArray(item)) continue
     const key = item.key
-    if (typeof key !== "string" || key.length === 0 || key.length > 128)
+    if (typeof key !== "string" || key.length === 0 || key.length > 128 || isProfileKey(key))
       continue
 
     // Worker 不支持转码：拒绝写入，并把历史遗留的开关强制落成 false。

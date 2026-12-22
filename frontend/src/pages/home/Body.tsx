@@ -8,7 +8,7 @@ import { Obj } from "./Obj"
 import { Readme } from "./Readme"
 import { Lake } from "./Lake"
 import { Right } from "./toolbar/Right"
-import { inFolder, label, isStar, toggleStar } from "./library"
+import { folderLayout, inFolder, label, isStar, toggleStar } from "./library"
 
 function Banner() {
   const { isHide } = useUtil()
@@ -62,12 +62,13 @@ export const Body = () => {
       class="body ol-content"
       classList={{
         "ol-fluid": getSetting("home_container") === "hope_container",
-        "ol-folder": inFolder(),
+        "ol-folder": folderLayout(),
+        "ol-pending": folderLayout() && !inFolder(),
       }}
     >
       <Readme files={["header.md", "top.md", "index.md"]} fromMeta="header" />
       <Show
-        when={!canGoUp() && inFolder()}
+        when={!canGoUp() && folderLayout()}
         fallback={
           <div
             class="ol-breadcrumb"
@@ -105,7 +106,7 @@ export const Body = () => {
       >
         <Banner />
       </Show>
-      <Show when={inFolder()}>
+      <Show when={folderLayout()}>
         <Right />
       </Show>
       <Obj />

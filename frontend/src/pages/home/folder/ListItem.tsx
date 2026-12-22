@@ -5,7 +5,6 @@ import {
   ProgressLabel,
   Text,
 } from "@hope-ui/solid"
-import { Motion } from "solid-motionone"
 import { useContextMenu } from "solid-contextmenu"
 import { batch, Show } from "solid-js"
 import { LinkWithPush } from "~/components"
@@ -63,10 +62,7 @@ export const ListItem = (props: { obj: StoreObj; index: number }) => {
     useSelectWithMouse()
   const filenameStyle = () => local["list_item_filename_overflow"]
   return (
-    <Motion.div
-      initial={{ opacity: 0, scale: 0.95 }}
-      animate={{ opacity: 1, scale: 1 }}
-      transition={{ duration: 0.2 }}
+    <div
       style={{
         width: "100%",
       }}
@@ -81,7 +77,6 @@ export const ListItem = (props: { obj: StoreObj; index: number }) => {
           rounded="$lg"
           transition="all 0.3s"
           _hover={{
-            transform: "scale(1.01)",
             bgColor: hoverColor(),
           }}
           as={LinkWithPush}
@@ -268,6 +263,6 @@ export const ListItem = (props: { obj: StoreObj; index: number }) => {
           </button>
         </div>
       </div>
-    </Motion.div>
+    </div>
   )
 }

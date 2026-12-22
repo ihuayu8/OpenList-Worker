@@ -28,7 +28,7 @@ import {
 } from "~/store"
 import { bus } from "~/utils"
 import { operations } from "./operations"
-import { label } from "../library"
+import { inFolder, label } from "../library"
 
 const views = { list: FiList, grid: FiGrid, image: FiImage }
 export const Right = () => {
@@ -41,7 +41,7 @@ export const Right = () => {
   const offline = () => write() && userCan("offline_download")
   const action = (name: string) => t("home.toolbar." + name)
   return (
-    <div class="ol-bar">
+    <div class="ol-bar" inert={!inFolder()}>
       <Show when={create()}>
         <button
           class="ol-button primary"

@@ -19,6 +19,7 @@ import { rawRouter } from "./raw"
 import { publicRouter } from "./public"
 import { mcpRouter } from "./mcp"
 import { debugRouter } from "./debug"
+import { s3AccountRouter } from "./s3"
 import { shareRouter } from "./share"
 import { taskRouter } from "./task"
 import { ssoRouter } from "./sso"
@@ -392,6 +393,7 @@ export function setupRouter(app: Hono) {
   app.route("/mcp", mcpRouter)
   app.route("/debug", debugRouter)
   app.route("/share", shareRouter)
+  app.route("/account/s3", s3AccountRouter)
   app.route("/task", taskRouter)
   app.route("/auth", ssoRouter)
   app.route("/authn", webauthnRouter)

@@ -1,3 +1,4 @@
+import { writeProfile } from "../internal/model/s3_profile"
 import { Hono } from "hono"
 import { getDb, saveDb } from "../internal/model/db"
 import { verifyUserPassword } from "./auth"
@@ -228,6 +229,13 @@ const deleteUserHandler = async (c: any) => {
     )
   }
 
+  // The highest user id can be reused after deletion.
+  writeProfile(db, id)
+  for (const share of db.shares || []) {
+    if (share.creator_id === id) {
+      share.creator_id = -1
+    }
+  }
   db.users = db.users.filter((u: any) => u.id !== id)
   await saveDb(db, c.env)
 

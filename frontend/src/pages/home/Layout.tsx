@@ -1,4 +1,14 @@
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js"
+import {
+  createEffect,
+  createSignal,
+  For,
+  onCleanup,
+  Show,
+  lazy,
+  Match,
+  Switch,
+  Suspense,
+} from "solid-js"
 import {
   Menu,
   MenuContent,
@@ -7,6 +17,7 @@ import {
   useColorMode,
 } from "@hope-ui/solid"
 import {
+  FiDatabase,
   FiChevronDown,
   FiChevronRight,
   FiClock,
@@ -60,6 +71,7 @@ import { Footer } from "./Footer"
 import { Toolbar } from "./toolbar/Toolbar"
 import {
   clearVisits,
+  folderLayout,
   inFolder,
   label,
   pageSearch,
@@ -68,7 +80,11 @@ import {
   toggleStar,
   useShortcuts,
 } from "./library"
+import { LocalSettings } from "./toolbar/LocalSettings"
 import "./workspace.css"
+
+const AccountS3 = lazy(() => import("./account/S3"))
+const MyShares = lazy(() => import("./account/Shares"))
 
 function Tree() {
   const { pathname, to } = useRouter()
@@ -144,7 +160,16 @@ function Account() {
 
 const Index = () => {
   const t = useT()
-  const { pathname, isShare, to } = useRouter()
+  const { pathname, isShare, to, searchParams } = useRouter()
+  const accountPage = () => {
+    if (UserMethods.is_guest(me()) || isShare()) return
+    const page = searchParams.ol_panel
+    if (page === "shares" || page === "s3") return page
+  }
+  const showAccount = (page: "shares" | "s3") => {
+    setDrawer(false)
+    to("/?ol_panel=" + page)
+  }
   const { isHidePath } = useUtil()
   const { colorMode, toggleColorMode } = useColorMode()
   const title = getSetting("site_title") || "OpenList"
@@ -240,7 +265,10 @@ const Index = () => {
           {menuButton()}
         </div>
         <nav class="ol-links" aria-label={label("library")}>
-          <button classList={{ active: !isShare() }} onClick={() => go("/")}>
+          <button
+            classList={{ active: !isShare() && !accountPage() }}
+            onClick={() => go("/")}
+          >
             <FiFolder />
             {label("files")}
           </button>
@@ -253,9 +281,19 @@ const Index = () => {
             {label("stars")}
           </button>
           <Show when={!UserMethods.is_guest(me())}>
-            <button onClick={() => go("/@manage/shares")}>
+            <button
+              classList={{ active: accountPage() === "shares" }}
+              onClick={() => showAccount("shares")}
+            >
               <FiShare2 />
               {label("shares")}
+            </button>
+            <button
+              classList={{ active: accountPage() === "s3" }}
+              onClick={() => showAccount("s3")}
+            >
+              <FiDatabase />
+              {label("s3")}
             </button>
           </Show>
           <Show when={mediaEnabled() && !isShare()}>
@@ -352,9 +390,10 @@ const Index = () => {
               <span>{title}</span>
             </button>
           </Show>
-          <Show when={inFolder()}>
+          <Show when={!accountPage() && folderLayout()}>
             <button
               class="ol-search"
+              disabled={!inFolder()}
               aria-label={search()}
               title={search()}
               onClick={() => bus.emit("tool", "search")}
@@ -394,8 +433,27 @@ const Index = () => {
             <Account />
           </div>
         </header>
-        <Toolbar />
-        <Body />
+        <Show
+          when={accountPage()}
+          fallback={
+            <>
+              <Toolbar />
+              <Body />
+            </>
+          }
+        >
+          <LocalSettings />
+          <Suspense fallback={<main class="ol-content" aria-busy="true" />}>
+            <Switch>
+              <Match when={accountPage() === "s3"}>
+                <AccountS3 />
+              </Match>
+              <Match when={accountPage() === "shares"}>
+                <MyShares />
+              </Match>
+            </Switch>
+          </Suspense>
+        </Show>
         <Footer />
       </div>
       <dialog

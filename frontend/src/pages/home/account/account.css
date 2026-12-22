@@ -1,0 +1,531 @@
+.ol-space .ol-content.ol-panel {
+  max-width: 1240px;
+  padding-top: clamp(25px, 3vw, 48px);
+  gap: 28px;
+}
+.ol-panel-head,
+.ol-section-title,
+.ol-share-filter,
+.ol-inline,
+.ol-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ol-panel-head,
+.ol-share-filter {
+  justify-content: space-between;
+}
+.ol-panel-head h1 {
+  font-size: clamp(23px, 2vw, 31px);
+  font-weight: 680;
+  line-height: 1.35;
+  letter-spacing: -0.025em;
+}
+.ol-panel p {
+  color: var(--ol-secondary);
+  line-height: 1.65;
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+.ol-panel .ol-panel-head p {
+  color: var(--ol-muted);
+}
+.ol-panel h2 {
+  font-size: 17px;
+  font-weight: 620;
+}
+.ol-settings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+.ol-section {
+  border: 1px solid var(--ol-border);
+  border-radius: 16px;
+  padding: 22px 26px 24px;
+  box-shadow: 0 3px 8px rgb(20 54 92 / 3%);
+}
+.ol-section-title {
+  min-height: 36px;
+}
+.ol-section-title h2 {
+  margin-right: auto;
+}
+.ol-section-title > svg {
+  color: var(--ol-accent);
+  width: 20px;
+  height: 20px;
+}
+.ol-section-title .ol-button {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+.ol-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+}
+.ol-section .ol-form-grid,
+.ol-editor details,
+.ol-editor details .ol-form-grid {
+  margin-top: 16px;
+}
+.ol-connect {
+  grid-template-columns: minmax(0, 1.75fr) minmax(0, 1fr);
+}
+.ol-section .ol-form-grid + p,
+.ol-buckets p {
+  font-size: 13px;
+  margin-top: 12px;
+  color: var(--ol-muted);
+}
+.ol-span {
+  grid-column: 1/-1;
+}
+.ol-editor.ol-space {
+  --ol-brand: #2864f5;
+  min-height: 0;
+  background: transparent;
+}
+.ol-editor details summary {
+  cursor: pointer;
+  color: var(--ol-accent);
+  font-weight: 500;
+}
+.ol-form-grid label,
+.ol-bucket-row label {
+  display: block;
+  font-size: 13px;
+  font-weight: 520;
+  color: var(--ol-secondary);
+  min-width: 0;
+}
+.ol-field,
+.ol-bucket-row .hope-input {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  min-height: 41px;
+  border: 1px solid var(--ol-border);
+  border-radius: 9px;
+  background: var(--ol-paper);
+  color: var(--ol-ink);
+  padding: 8px 12px;
+  font: inherit;
+  font-weight: 400;
+  font-size: 14px;
+  outline: 0;
+}
+.ol-field.ol-inline {
+  display: flex;
+  padding: 0 4px 0 12px;
+  gap: 0;
+}
+.ol-field.ol-inline > svg {
+  width: 18px;
+  height: 18px;
+  margin-right: 9px;
+  color: var(--ol-muted);
+  flex: none;
+}
+.ol-field input {
+  flex: 1;
+  min-width: 0;
+  color: inherit;
+  font: inherit;
+  border: 0;
+  background: none;
+  outline: 0;
+  padding: 0;
+}
+.ol-panel .ol-field .ol-icon,
+.ol-panel .ol-share-actions .ol-icon {
+  width: 33px;
+  height: 33px;
+}
+.ol-panel .ol-field .ol-icon svg,
+.ol-panel .ol-share-actions .ol-icon svg {
+  width: 16px;
+  height: 16px;
+}
+.ol-field:focus-within,
+.ol-bucket-row .hope-input:focus {
+  border-color: var(--ol-accent);
+  box-shadow: 0 0 0 3px var(--ol-tint);
+}
+.ol-field[aria-invalid="true"] {
+  border-color: #db5a54;
+}
+.ol-field::placeholder,
+.ol-field input::placeholder {
+  color: var(--ol-muted);
+}
+.ol-form-grid label > .ol-field,
+.ol-form-grid label[for] + div,
+.ol-bucket-row label > .ol-field,
+.ol-bucket-row label + div {
+  margin-top: 7px;
+}
+.ol-toggle {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--ol-secondary);
+  justify-content: space-between;
+}
+.ol-toggle input {
+  appearance: none;
+  cursor: pointer;
+  position: relative;
+  width: 37px;
+  height: 22px;
+  background: var(--ol-faint);
+  border-radius: 30px;
+  transition: background 0.15s;
+}
+.ol-toggle input:checked {
+  background: var(--ol-brand);
+}
+.ol-toggle input:before {
+  content: "";
+  position: absolute;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  left: 3px;
+  top: 3px;
+  background: white;
+  box-shadow: 0 1px 3px #1b345c30;
+  transition: transform 0.15s;
+}
+.ol-toggle input:checked:before {
+  transform: translateX(15px);
+}
+.ol-redirect {
+  display: flex;
+  margin-top: 16px;
+}
+.ol-redirect .ol-toggle {
+  flex-direction: row-reverse;
+}
+.ol-bucket-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) auto minmax(0, 3fr) auto;
+  align-items: end;
+  gap: 16px;
+  margin-top: 17px;
+}
+.ol-bucket-row > svg {
+  align-self: end;
+  margin-bottom: 12px;
+  color: var(--ol-muted);
+}
+.ol-bucket-row > div {
+  min-width: 0;
+}
+.ol-bucket-row .hope-button {
+  background: var(--ol-soft);
+  color: var(--ol-ink);
+  border-radius: 9px;
+  height: 41px;
+  flex-shrink: 0;
+}
+.ol-panel button:disabled,
+.ol-editor button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+.ol-panel .ol-danger:hover {
+  color: #de534e;
+  background: #f0474512;
+}
+.ol-panel .ol-notice {
+  border-radius: 10px;
+  padding: 13px 16px;
+  background: var(--ol-tint);
+  color: var(--ol-ink);
+  font-size: 13px;
+}
+.ol-section .ol-notice {
+  margin-top: 15px;
+}
+.ol-loading-strip {
+  height: 3px;
+  background: linear-gradient(
+    90deg,
+    var(--ol-tint),
+    var(--ol-accent),
+    var(--ol-tint)
+  );
+  border-radius: 2px;
+}
+.ol-share-filter > div {
+  gap: 2px;
+  flex-wrap: wrap;
+}
+.ol-share-filter button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--ol-secondary);
+  background: none;
+  border: 0;
+  cursor: pointer;
+  border-radius: 9px;
+  padding: 9px 13px;
+  font-weight: 520;
+}
+.ol-share-filter button span {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+}
+.ol-share-filter button:hover {
+  background: var(--ol-soft);
+}
+.ol-share-filter button[aria-pressed="true"] {
+  background: var(--ol-tint);
+  color: var(--ol-accent);
+}
+.ol-share-filter .ol-field {
+  max-width: 265px;
+  background: var(--ol-rail);
+  min-height: 38px;
+}
+.ol-share-list {
+  margin-top: -10px;
+}
+.ol-share-line {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 12% 12% 16% 142px;
+  column-gap: 10px;
+  align-items: center;
+  border-bottom: 1px solid var(--ol-line);
+  padding: 17px 16px;
+  color: var(--ol-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.ol-share-head {
+  background: var(--ol-rail);
+  border-radius: 10px;
+  border: 0;
+  font-size: 13px;
+  padding: 13px 16px;
+}
+.ol-share-head span:last-child {
+  text-align: center;
+}
+.ol-share-line:not(.ol-share-head):hover {
+  background: var(--ol-rail);
+}
+.ol-views-count svg {
+  display: none;
+}
+.ol-share-file {
+  gap: 13px;
+  min-width: 0;
+}
+.ol-share-file > div {
+  min-width: 0;
+}
+.ol-share-file a,
+.ol-share-file small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ol-share-file a {
+  font-weight: 550;
+  color: var(--ol-ink);
+  text-decoration: none;
+  font-size: 15px;
+}
+.ol-share-file a:hover {
+  color: var(--ol-accent);
+}
+.ol-share-file small {
+  color: var(--ol-muted);
+  margin-top: 3px;
+  font-size: 12px;
+}
+.ol-share-file small svg {
+  display: inline;
+  margin-right: 4px;
+  vertical-align: -1px;
+}
+.ol-badge-icon {
+  display: grid;
+  place-items: center;
+  width: 39px;
+  height: 39px;
+  flex: none;
+  border-radius: 12px;
+  background: var(--ol-tint);
+  color: var(--ol-accent);
+  font-size: 19px;
+}
+.ol-share-actions {
+  gap: 3px;
+  justify-content: flex-end;
+}
+.ol-status {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  width: fit-content;
+  border-radius: 24px;
+  color: var(--ol-secondary);
+  background: var(--ol-soft);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+}
+.ol-status:before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.ol-status[data-status="work"] {
+  color: #07855e;
+  background: #19c99018;
+}
+.ol-status[data-status="invalid"] {
+  color: #b75e11;
+  background: #ffad251c;
+}
+.hope-ui-dark .ol-status[data-status="work"] {
+  color: #58d6af;
+}
+.hope-ui-dark .ol-status[data-status="invalid"] {
+  color: #ffc178;
+}
+.ol-empty-state {
+  text-align: center;
+  padding: 10vh 15px;
+}
+.ol-empty-state svg {
+  font-size: 36px;
+  color: var(--ol-accent);
+  margin: 0 auto 15px;
+}
+@media (max-width: 780px) {
+  .ol-panel-head {
+    align-items: flex-start;
+  }
+  .ol-panel-head p {
+    max-width: 25em;
+  }
+  .ol-share-filter {
+    align-items: stretch;
+    flex-direction: column-reverse;
+  }
+  .ol-share-filter .ol-field {
+    max-width: none;
+  }
+  .ol-share-filter > div {
+    justify-content: space-between;
+  }
+  .ol-share-filter button {
+    padding: 8px;
+    gap: 4px;
+    font-size: 13px;
+  }
+  .ol-share-line {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 9px;
+    padding: 15px 2px;
+  }
+  .ol-share-file {
+    grid-column: 1/3;
+  }
+  .ol-share-head {
+    display: none;
+  }
+  .ol-share-expiry,
+  .ol-views-count {
+    font-size: 12px;
+  }
+  .ol-views-count svg {
+    display: inline;
+    vertical-align: -2px;
+    margin-right: 3px;
+  }
+  .ol-share-actions {
+    gap: 2px;
+  }
+  .ol-status {
+    justify-self: end;
+  }
+  .ol-section {
+    padding: 16px;
+  }
+  .ol-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 14px;
+  }
+  .ol-bucket-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+  }
+  .ol-bucket-row > div {
+    grid-column: 1/-1;
+  }
+  .ol-bucket-row > svg {
+    display: none;
+  }
+  .ol-bucket-row > button {
+    grid-area: 1 / 2;
+  }
+  .ol-section-title {
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .ol-section-title h2 {
+    font-size: 16px;
+  }
+  .ol-section-title .ol-button {
+    padding: 0 8px;
+  }
+}
+@media (max-width: 580px) {
+  .ol-space .ol-content.ol-panel {
+    gap: 19px;
+  }
+  .ol-panel-head {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 8px;
+  }
+  .ol-panel-head > div:first-child {
+    display: contents;
+  }
+  .ol-panel-head p {
+    grid-column: 1/-1;
+    grid-row: 2;
+    margin: 0;
+    max-width: none;
+    font-size: 13px;
+  }
+  .ol-panel-head h1 {
+    align-self: center;
+    font-size: 21px;
+  }
+  .ol-panel-head .ol-inline {
+    gap: 2px;
+  }
+  .ol-panel-head .ol-button.primary {
+    padding: 0 11px;
+    font-size: 13px;
+    gap: 5px;
+  }
+  .ol-share-filter button {
+    padding: 8px 6px;
+  }
+  .ol-panel-head .ol-icon {
+    width: 32px;
+  }
+}

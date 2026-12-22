@@ -1,6 +1,6 @@
 # OpenList Worker 新版前台
 
-基于 [Worker 20542cad](https://github.com/ihuayu8/OpenList-Worker/tree/20542cad22a7cdc7b6a3aaf9b8683ef74995c03e) 和 [OpenList-Frontend 4.2.10](https://github.com/OpenListTeam/OpenList-Frontend/tree/2ee108fda6fb1bbaafb0a85e23ee28ae016d2970)。原有 API、数据库、存储驱动和权限模型保持不变。
+基于 [Worker 20542cad](https://github.com/ihuayu8/OpenList-Worker/tree/20542cad22a7cdc7b6a3aaf9b8683ef74995c03e) 和 [OpenList-Frontend 4.2.10](https://github.com/OpenListTeam/OpenList-Frontend/tree/2ee108fda6fb1bbaafb0a85e23ee28ae016d2970)。前台的「我的分享」和个人 S3 设置依赖本仓库新增的服务端接口，升级时请同时部署前后端。
 
 ## 接入已有项目
 
@@ -22,7 +22,7 @@ pnpm run build
 
 ## 直接使用预编译前端
 
-将配套的 `OpenList-dist.zip` 解压至 Worker 根目录，确认入口为 `dist/index.html`。在已安装 Worker 依赖的项目中，执行 `pnpm run build:edge` 生成服务端产物，或执行 `pnpm run dev:worker` 本地检查。若已连接部署平台，请确保它能拿到同一份静态资源。
+将配套的 `OpenList-dist.zip` 解压至 Worker 根目录，确认入口为 `dist/index.html`。预编译资源和 Worker 源码应来自同一版本。在已安装 Worker 依赖的项目中，执行 `pnpm run build:edge` 生成服务端产物，或执行 `pnpm run dev:worker` 本地检查。若已连接部署平台，请确保它能拿到同一份静态资源。
 
 - 只替换 `dist` 时，原版 Worker 的 `pnpm run build` 会重新获取前端。需要复用完整构建命令时，把静态文件放到另一个目录，并将构建变量 `FRONTEND_DIST` 指向其中包含 `index.html` 的目录。不要把该变量指向构建目标 `dist` 本身。
 - 使用同源静态资源时留空 `ASSET_URLS`。使用自有 CDN 时，上传本次构建的整套静态资源，并将该变量指向对应目录。指向官方 npm 包的 CDN 可能回退到官方界面。
@@ -36,6 +36,14 @@ pnpm run build
 - 文件列表默认显示复选框，已有设置优先。勾选后显示批量工具栏。每行的省略号与右键共用原操作菜单。新建菜单提供文件和文件夹。手机端的离线下载与目录维护操作在工具栏的更多菜单中。
 - 搜索优先调用现有索引。停用索引、分享目录或索引未命中时，界面标明只在当前已加载的可见条目中搜索。原有语言包继续生效，新增文案提供简中、繁中、英文，其余语言使用英文回退。
 - 媒体库启用时，侧栏按已启用的媒体类型提供入口。管理后台与媒体库内部沿用官方页面。
+
+## 我的分享与 S3
+
+- 登录后从侧栏进入「我的分享」。有分享权限的用户可以搜索、复制、编辑、启用、停用和删除自己的链接，也可以从文件列表选择文件后直接分享。管理员可在原管理后台查看全站分享。
+- 「S3 对象存储」对管理员显示全站网关、区域、重定向、全站密钥和桶映射。全站密钥拥有管理员权限，不能分发给普通用户。关闭全站网关也会停止个人密钥访问。
+- 普通用户在同一入口设置自己的桶名和目录，点击「生成并启用」，将页面上的 Endpoint、区域、Access Key ID 和 Secret Access Key 填入支持路径式访问的 S3 客户端。个人 Secret Key 只在生成或轮换时返回，离开前请复制保存。轮换会使旧密钥失效，撤销会删除该账号的密钥和桶映射，不会删除文件。
+- 每个普通账号可设置一对密钥和多个桶。目录以用户根目录为起点，受账号读写权限和全站桶映射限制。全站配置了桶映射时，个人目录必须位于相应的可访问范围内。个人配置随账号删除而清除。
+- 个人密钥与全站密钥沿用 Worker 的敏感配置存储机制。默认的 `DB_CIPHER=none` 会以明文保存，请保护数据库和备份。需要加密存储时请按项目说明配置 `DB_CIPHER` 与持久化密钥。
 
 ## 维护和回退
 

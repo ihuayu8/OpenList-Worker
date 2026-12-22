@@ -17,7 +17,8 @@ import { md5, sha1, sha256 } from "../internal/seed/hashers"
 import { passwordStampOf } from "../pkg/password"
 import { adminRouter } from "./admin"
 import { publicRouter } from "./public"
-import { s3Router } from "./s3"
+import { s3Router, s3AccountRouter } from "./s3"
+import { shareRouter } from "./share"
 
 class MockKV {
   store = new Map<string, string>()
@@ -322,6 +323,8 @@ async function seedS3Env(
 function makeApp() {
   const app = new Hono()
   app.route("/s3", s3Router)
+  app.route("/api/account/s3", s3AccountRouter)
+  app.route("/api/share", shareRouter)
   app.route("/api/public", publicRouter)
   app.route("/api/admin", adminRouter)
   return app
@@ -1317,4 +1320,169 @@ test("S3 synthetic ETag for drivers without MD5 ends with -0, and zero-alloc has
     /^"[0-9a-f]{32}-0"$/,
     "Synthetic fallback ETag must carry -0 suffix so rclone does not misinterpret it as content MD5",
   )
+})
+
+test("Personal keys and shares stay with their owner and current root", async () => {
+  const { env, r2, kv } = createEnv()
+  env.DB_CIPHER = "aes-256-gcm"
+  const users = [5, 6].map((id) => ({
+    id,
+    username: "reader" + id,
+    password: "x",
+    salt: "",
+    role: 0,
+    permission: 1 << 14,
+    base_path: "/drive/user" + id,
+    disabled: false,
+    pwd_update_at: new Date().toISOString(),
+  }))
+  await seedS3Env(env, {
+    s3Buckets: [{ name: "global", path: "/drive/user5/docs" }],
+    extraUsers: users,
+  })
+  const app = makeApp()
+  const [alice, bob] = await Promise.all(
+    users.map((u) =>
+      sign(
+        {
+          id: u.id,
+          username: u.username,
+          role: u.role,
+          pwd_ts: passwordStampOf(u),
+          exp: Math.floor(Date.now() / 1000) + 600,
+        },
+        env.JWT_SECRET,
+      ),
+    ),
+  )
+  async function api(token: string, path: string, body?: any) {
+    const res = await app.request(
+      "/api/" + path,
+      {
+        method: body ? "POST" : "GET",
+        headers: { Authorization: token, "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : undefined,
+      },
+      env,
+    )
+    return (await res.json()) as any
+  }
+  const url = "account/s3"
+  const mapping = { enabled: true, buckets: [{ name: "docs", path: "/docs" }] }
+  assert.equal((await api("", url)).code, 403)
+  assert.equal((await api(bob, url, mapping)).code, 400)
+  assert.equal(
+    (await api(alice, url, { enabled: true, buckets: [] })).code,
+    400,
+  )
+  assert.equal(
+    (
+      await api(alice, url, {
+        enabled: true,
+        buckets: [{ name: "docs", path: "/other" }],
+      })
+    ).code,
+    400,
+  )
+  const created = await api(alice, url, { ...mapping, id: 6, accessKeyId: AK })
+  assert.equal(created.code, 200)
+  const { accessKeyId: ak, secretAccessKey: sk } = created.data
+  assert.ok(ak && sk && ak !== AK && sk !== SK)
+  assert.ok(!Array.from(kv.store.values()).some((value) => value.includes(sk)))
+  assert.equal((await api(alice, url)).data.secretAccessKey, undefined)
+  assert.equal((await api(bob, url)).data.accessKeyId, "")
+  for (const [token, path] of [
+    [ADMIN_TOKEN, "admin/setting/list"],
+    ["", "public/settings"],
+  ]) {
+    assert.ok(!JSON.stringify(await api(token, path)).includes(sk))
+  }
+  const request = (method = "GET", path = "/s3/") =>
+    signedReq(app, env, method, path, null, {}, { ak, sk })
+  const list = await request()
+  assert.equal(list.status, 200)
+  const xml = await list.text()
+  assert.match(xml, /<Name>docs<\/Name>/)
+  assert.doesNotMatch(xml, /global/)
+  await r2.put("user5/docs/file.txt", "the owner")
+  await r2.put("user6/docs/file.txt", "someone else")
+  const file = await request("GET", "/s3/docs/file.txt")
+  assert.equal(file.status, 200)
+  assert.equal(await file.text(), "the owner")
+  assert.equal((await request("HEAD", "/s3/global")).status, 404)
+  assert.equal((await request("PUT", "/s3/docs/file.txt")).status, 403)
+  assert.equal((await api(alice, url, mapping)).data.secretAccessKey, undefined)
+  assert.equal((await request()).status, 200)
+  await api(alice, url, { ...mapping, enabled: false })
+  assert.equal((await request()).status, 403)
+  await api(alice, url, mapping)
+  const setGlobal = (path: string) =>
+    api(ADMIN_TOKEN, "admin/setting/save", [
+      {
+        key: "s3_buckets",
+        value: JSON.stringify([{ name: "global", path }]),
+      },
+    ])
+  await setGlobal("/drive/user6")
+  assert.equal((await request()).status, 403)
+  await setGlobal("/drive/user5")
+  assert.equal((await request()).status, 200)
+  const rotated = await api(alice, url, { ...mapping, rotate: true })
+  assert.notEqual(rotated.data.accessKeyId, ak)
+  assert.equal((await request()).status, 403)
+  assert.equal((await api(alice, url, { revoke: true })).data.accessKeyId, "")
+  assert.equal(
+    (
+      await signedReq(
+        app,
+        env,
+        "GET",
+        "/s3/",
+        null,
+        {},
+        {
+          ak: rotated.data.accessKeyId,
+          sk: rotated.data.secretAccessKey,
+        },
+      )
+    ).status,
+    403,
+  )
+  assert.equal((await signedReq(app, env, "GET", "/s3/")).status, 200)
+
+  const mine = "share/mine/"
+  assert.equal((await api("", mine + "list")).code, 403)
+  const share = await api(alice, "share/create", {
+    files: ["/docs"],
+    creator: users[1].username,
+    creator_role: 2,
+    creator_id: 6,
+  })
+  assert.equal(share.code, 200)
+  const { id } = share.data
+  assert.equal(share.data.creator_id, 5)
+  assert.deepEqual((await api(alice, mine + "list")).data.content[0].files, [
+    "/docs",
+  ])
+  assert.equal((await api(bob, mine + "list")).data.total, 0)
+  for (const op of ["disable", "enable", "delete", "update"]) {
+    assert.equal(
+      (await api(bob, mine + op + "?id=" + id, { id, pwd: "x" })).code,
+      404,
+    )
+  }
+  assert.equal(
+    (await api(alice, mine + "update", { id, files: ["/../other"] })).code,
+    400,
+  )
+  assert.equal(
+    (await api(alice, mine + "update", { id, files: ["/new"] })).code,
+    200,
+  )
+  assert.equal((await api(alice, mine + "disable?id=" + id, {})).code, 200)
+  const all = await api(ADMIN_TOKEN, "share/list")
+  assert.deepEqual(all.data.content[0].files, ["/drive/user5/new"])
+  assert.equal(all.data.content[0].disabled, true)
+  assert.equal((await api(alice, mine + "delete?id=" + id, {})).code, 200)
+  assert.equal((await api(alice, mine + "list")).data.total, 0)
 })

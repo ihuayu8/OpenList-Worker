@@ -1,5 +1,4 @@
 import { Center, VStack, Text } from "@hope-ui/solid"
-import { Motion } from "solid-motionone"
 import { useContextMenu } from "solid-contextmenu"
 import { batch, Show } from "solid-js"
 import { CenterLoading, LinkWithPush, ImageWithError } from "~/components"
@@ -27,10 +26,7 @@ export const GridItem = (props: { obj: StoreObj; index: number }) => {
   const { openWithDoubleClick, toggleWithClick, restoreSelectionCache } =
     useSelectWithMouse()
   return (
-    <Motion.div
-      initial={{ opacity: 0, scale: 0.9 }}
-      animate={{ opacity: 1, scale: 1 }}
-      transition={{ duration: 0.2 }}
+    <div
       style={{
         width: "100%",
       }}
@@ -45,7 +41,6 @@ export const GridItem = (props: { obj: StoreObj; index: number }) => {
         rounded="$lg"
         transition="all 0.3s"
         _hover={{
-          transform: "scale(1.06)",
           bgColor: hoverColor(),
         }}
         as={LinkWithPush}
@@ -141,6 +136,6 @@ export const GridItem = (props: { obj: StoreObj; index: number }) => {
           {props.obj.name}
         </Text>
       </VStack>
-    </Motion.div>
+    </div>
   )
 }

@@ -12,6 +12,7 @@ import {
   setJsonEnvCtx,
   writePersistedSecret,
 } from "./store/json"
+import { isProfileKey } from "./s3_profile"
 import { getStoreBackend, readCipher } from "./store/backend"
 
 // 保持外部（middlewares.ts / router.ts / admin.ts）对 getKvBinding / getKvStatus
@@ -1331,8 +1332,17 @@ const ensureDefaultStorages = (db: any) => {
 
 const ensureDefaultShares = (db: any) => {
   if (!db) return
-  if (!db.shares) {
-    db.shares = []
+  if (!Array.isArray(db.shares)) db.shares = []
+  // Bind legacy KV records before a user can rename their account. Missing
+  // creators stay admin-managed even if someone later claims the old name.
+  if (db.shares.some((s: any) => s?.creator_id == null && s?.creator)) {
+    const users = new Map<string, User>()
+    for (const user of db.users || []) users.set(user.username, user)
+    for (const share of db.shares) {
+      if (share?.creator_id != null || !share?.creator) continue
+      const user = users.get(share.creator)
+      share.creator_id = user && user.role === share.creator_role ? user.id : -1
+    }
   }
 }
 
@@ -1634,6 +1644,9 @@ const SENSITIVE_SETTING_KEYS = new Set([
   "ocr_api",
   "handle_hook_after_writing",
 ])
+
+const isSensitiveSetting = (key: string) =>
+  SENSITIVE_SETTING_KEYS.has(key) || isProfileKey(key)
 
 let encryptionKeyWarned = false
 /** 一次性告警：数据中存在密文但拿不到密钥（避免每次加载都刷屏） */
@@ -2084,7 +2097,7 @@ function hasSealedValues(data: any): boolean {
   for (const st of data.settings || []) {
     if (
       st &&
-      SENSITIVE_SETTING_KEYS.has(st.key) &&
+      isSensitiveSetting(st.key) &&
       detectCipherPrefix(st.value)
     ) {
       return true
@@ -2163,7 +2176,7 @@ async function sealDb(
   const srcSettings: any[] = Array.isArray(data.settings) ? data.settings : []
   for (let i = 0; i < srcSettings.length; i++) {
     const st = srcSettings[i]
-    if (!st || !SENSITIVE_SETTING_KEYS.has(st.key) || !st.value) continue
+    if (!st || !isSensitiveSetting(st.key) || !st.value) continue
     const sealed = await sealValue(
       String(st.value),
       fieldCipher,
@@ -2261,7 +2274,7 @@ async function unsealDb(
     const st = srcSettings[i]
     if (
       st &&
-      SENSITIVE_SETTING_KEYS.has(st.key) &&
+      isSensitiveSetting(st.key) &&
       typeof st.value === "string" &&
       isSealedCiphertext(st.value)
     ) {

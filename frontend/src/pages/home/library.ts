@@ -14,6 +14,7 @@ const labels = {
   files: ["全部文件", "All files", "全部檔案"],
   visits: ["最近访问", "Recently opened", "最近瀏覽"],
   stars: ["我的收藏", "Favorites", "我的收藏"],
+  s3: ["S3 对象存储", "S3 storage", "S3 物件儲存"],
   shares: ["我的分享", "My shares", "我的分享"],
   quick: ["快捷访问", "Quick access", "快速存取"],
   search: ["搜索文件或文件夹", "Search files and folders", "搜尋檔案或資料夾"],
@@ -63,6 +64,13 @@ export const label = (key: keyof typeof labels) =>
 export const inFolder = () =>
   !objStore.err &&
   (objStore.state === State.Folder || objStore.state === State.FetchingMore)
+// Pending folder requests must not briefly use the narrower preview layout.
+export const folderLayout = () =>
+  inFolder() ||
+  (!objStore.err &&
+    [State.Initial, State.FetchingObj, State.FetchingObjs].includes(
+      objStore.state,
+    ))
 export const pageSearch = () => getSetting("search_index") === "none"
 
 // Store paths only. Neither signed URLs nor share paths, queries or access
@@ -125,7 +133,7 @@ export function toggleStar(path: string, directory: boolean) {
 }
 
 export function useShortcuts() {
-  const { pathname, isShare } = useRouter()
+  const { pathname, isShare, searchParams } = useRouter()
   const { isHide, isHidePath } = useUtil()
   const [roots, setRoots] = createSignal<string[]>([])
   createEffect(
@@ -151,7 +159,7 @@ export function useShortcuts() {
     ),
   )
   createEffect(() => {
-    if (pathname() === "/" && inFolder()) {
+    if (!searchParams.ol_panel && pathname() === "/" && inFolder()) {
       setRoots(
         objStore.objs
           .filter((o) => o.is_dir && !isHide(o))
