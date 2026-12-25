@@ -13,7 +13,7 @@ import {
   FiServer,
   FiTrash2,
 } from "solid-icons/fi"
-import { FolderChooseInput } from "~/components"
+import { BucketPath } from "./BucketPath"
 import { useT, useUtil } from "~/hooks"
 import { me } from "~/store"
 import { UserMethods, type SettingItem } from "~/types"
@@ -487,7 +487,8 @@ export default function S3() {
                   <label for={"ol-dir-" + i}>
                     {word("目录路径", "Directory path", "目錄路徑")}
                   </label>
-                  <FolderChooseInput
+                  <BucketPath
+                    allowed={admin ? undefined : form.allowed}
                     id={"ol-dir-" + i}
                     value={bucket().path}
                     onChange={(path) => {
